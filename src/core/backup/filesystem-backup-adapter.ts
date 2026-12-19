@@ -28,7 +28,8 @@
  * the full local-backup-vs-disaster-recovery distinction.
  */
 
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { sha256Hex } from './backup-contract.ts';
@@ -41,6 +42,7 @@ const MANIFEST_FILE = 'manifest.json';
 const METADATA_FILE = 'metadata.json';
 const CONTENT_DIRECTORY = 'content';
 const TENANT_SCOPE_SEGMENT = '_tenant';
+const STAGING_PREFIX = '.staging-';
 
 /** Minimal structured-logging surface, matching `IntegrationLogger` in `src/integrations/types.ts` without importing it (keeps `src/core/` free of a `src/integrations/` dependency). */
 export interface BackupAdapterLogger {
@@ -230,38 +232,71 @@ export function createFilesystemBackupAdapter(options: FilesystemBackupAdapterOp
     return join(basePath, pathSegment(tenantId, 'tenantId'), pathSegment(userId, 'userId'));
   }
 
+  /**
+   * Checks the whole input before any byte touches the disk: manifest members
+   * and supplied content must match exactly (no missing, extra, or duplicate
+   * member), and every member must match its declared size and checksum.
+   * Returns the content buffers in supplied order.
+   */
+  function validateArchiveInput(manifest: BackupManifest, entries: readonly StoredArchiveEntryContent[], contentDir: string): { readonly path: string; readonly target: string; readonly buffer: Buffer }[] {
+    const declaredByPath = new Map<string, BackupManifest['entries'][number]>();
+    for (const memberEntry of manifest.entries) {
+      if (declaredByPath.has(memberEntry.path)) throw new Error(`manifest declares entry ${memberEntry.path} more than once`);
+      declaredByPath.set(memberEntry.path, memberEntry);
+    }
+    const suppliedPaths = new Set<string>();
+    const validated: { path: string; target: string; buffer: Buffer }[] = [];
+    for (const entryContent of entries) {
+      const declared = declaredByPath.get(entryContent.path);
+      if (!declared) throw new Error(`entry ${entryContent.path} is not declared in the manifest`);
+      if (suppliedPaths.has(entryContent.path)) throw new Error(`entry ${entryContent.path} is supplied more than once`);
+      suppliedPaths.add(entryContent.path);
+      const target = resolveWithinDirectory(contentDir, entryContent.path);
+      const buffer = typeof entryContent.content === 'string' ? Buffer.from(entryContent.content, 'utf8') : Buffer.from(entryContent.content);
+      if (sha256Hex(buffer) !== declared.sha256) throw new Error(`entry ${entryContent.path} content does not match its manifest checksum`);
+      if (buffer.byteLength !== declared.bytes) throw new Error(`entry ${entryContent.path} content size does not match its manifest size`);
+      validated.push({ path: entryContent.path, target, buffer });
+    }
+    for (const declaredPath of declaredByPath.keys()) {
+      if (!suppliedPaths.has(declaredPath)) throw new Error(`manifest entry ${declaredPath} has no supplied content`);
+    }
+    return validated;
+  }
+
   async function writeArchive(input: WriteArchiveInput): Promise<WriteArchiveResult> {
     await ensureReady();
     const { manifest, entries, encryptedMetadata } = input;
     const dir = archiveDirectory(manifest.tenantId, manifest.userId, manifest.archiveId);
-    await mkdir(dir, { recursive: true });
+    const validated = validateArchiveInput(manifest, entries, join(dir, CONTENT_DIRECTORY));
+    if (await pathExists(dir)) throw new Error(`archive ${manifest.archiveId} already exists`);
 
-    const manifestPath = join(dir, MANIFEST_FILE);
-    await writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
-
-    const contentDir = join(dir, CONTENT_DIRECTORY);
-    const declaredByPath = new Map(manifest.entries.map((memberEntry) => [memberEntry.path, memberEntry]));
-    const entryPaths: string[] = [];
-    for (const entryContent of entries) {
-      const declared = declaredByPath.get(entryContent.path);
-      if (!declared) throw new Error(`entry ${entryContent.path} is not declared in the manifest`);
-      const target = resolveWithinDirectory(contentDir, entryContent.path);
-      const buffer = typeof entryContent.content === 'string' ? Buffer.from(entryContent.content, 'utf8') : Buffer.from(entryContent.content);
-      const digest = sha256Hex(buffer);
-      if (digest !== declared.sha256) throw new Error(`entry ${entryContent.path} content does not match its manifest checksum`);
-      if (buffer.byteLength !== declared.bytes) throw new Error(`entry ${entryContent.path} content size does not match its manifest size`);
-      await mkdir(dirname(target), { recursive: true });
-      await writeFile(target, buffer);
-      entryPaths.push(target);
+    // Stage next to the final directory so the publishing rename stays on one filesystem.
+    // Staging names start with a dot, which `pathSegment` never allows for an archive ID.
+    const parentDir = dirname(dir);
+    await mkdir(parentDir, { recursive: true });
+    const stagingDir = join(parentDir, `${STAGING_PREFIX}${randomUUID()}`);
+    try {
+      await mkdir(stagingDir);
+      const stagingContentDir = join(stagingDir, CONTENT_DIRECTORY);
+      for (const member of validated) {
+        const stagedTarget = resolveWithinDirectory(stagingContentDir, member.path);
+        await mkdir(dirname(stagedTarget), { recursive: true });
+        await writeFile(stagedTarget, member.buffer);
+      }
+      if (encryptedMetadata) await writeFile(join(stagingDir, METADATA_FILE), JSON.stringify(encryptedMetadata), 'utf8');
+      await writeFile(join(stagingDir, MANIFEST_FILE), JSON.stringify(manifest, null, 2), 'utf8');
+      await rename(stagingDir, dir);
+    } catch (error) {
+      await rm(stagingDir, { recursive: true, force: true });
+      throw error;
     }
 
-    let encryptedMetadataPath: string | null = null;
-    if (encryptedMetadata) {
-      encryptedMetadataPath = join(dir, METADATA_FILE);
-      await writeFile(encryptedMetadataPath, JSON.stringify(encryptedMetadata), 'utf8');
-    }
-
-    return Object.freeze({ archiveDir: dir, manifestPath, entryPaths: Object.freeze(entryPaths), encryptedMetadataPath });
+    return Object.freeze({
+      archiveDir: dir,
+      manifestPath: join(dir, MANIFEST_FILE),
+      entryPaths: Object.freeze(validated.map((member) => member.target)),
+      encryptedMetadataPath: encryptedMetadata ? join(dir, METADATA_FILE) : null,
+    });
   }
 
   async function readManifest(location: StoredArchiveLocation): Promise<BackupManifest> {
@@ -298,7 +333,7 @@ export function createFilesystemBackupAdapter(options: FilesystemBackupAdapterOp
     const dir = accountDirectory(input.tenantId, input.userId);
     let deletedArchiveIds: string[];
     try {
-      deletedArchiveIds = await readdir(dir);
+      deletedArchiveIds = (await readdir(dir)).filter((name) => !name.startsWith(STAGING_PREFIX));
     } catch {
       deletedArchiveIds = [];
     }
@@ -308,11 +343,19 @@ export function createFilesystemBackupAdapter(options: FilesystemBackupAdapterOp
 
   async function listArchives(input: { readonly tenantId: string; readonly userId?: string | null }): Promise<readonly string[]> {
     const dir = join(basePath, pathSegment(input.tenantId, 'tenantId'), scopeSegment(input.userId));
+    let names: string[];
     try {
-      return Object.freeze(await readdir(dir));
+      names = await readdir(dir);
     } catch {
       return Object.freeze([]);
     }
+    // Only published archives count: skip staging directories and directories without a manifest.
+    const published: string[] = [];
+    for (const name of names) {
+      if (name.startsWith(STAGING_PREFIX)) continue;
+      if (await pathExists(join(dir, name, MANIFEST_FILE))) published.push(name);
+    }
+    return Object.freeze(published);
   }
 
   return Object.freeze({

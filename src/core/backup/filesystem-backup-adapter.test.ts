@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,6 +14,7 @@ import {
   decryptArchiveMetadata,
   encryptArchiveMetadata,
   sha256Hex,
+  verifyArchiveManifest,
 } from './backup-contract.ts';
 import { FILESYSTEM_BACKUP_ADAPTER_KIND, createFilesystemBackupAdapter } from './filesystem-backup-adapter.ts';
 
@@ -163,6 +164,103 @@ test('writeArchive refuses to write outside the archive directory even if a path
     () => adapter.writeArchive({ manifest: escaping, entries: [{ path: '../escape.eml', content: 'hello mail' }] }),
     /is not declared in the manifest|escapes its storage directory/,
   );
+});
+
+const validEntries = [{ path: 'mail/INBOX/0001.eml', content: 'hello mail' }, { path: 'calendar/home.ics', content: 'hello event' }];
+
+test('writeArchive rejects incomplete, extra, duplicate, or mismatched content and publishes nothing', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-validate-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const { manifest } = sampleManifest('archive-020');
+
+  const cases: { name: string; entries: { path: string; content: string }[]; error: RegExp }[] = [
+    { name: 'empty content', entries: [], error: /has no supplied content/ },
+    { name: 'missing member', entries: [validEntries[0]], error: /calendar\/home\.ics has no supplied content/ },
+    { name: 'extra member', entries: [...validEntries, { path: 'extra.txt', content: 'x' }], error: /is not declared in the manifest/ },
+    { name: 'duplicate member', entries: [validEntries[0], validEntries[0], validEntries[1]], error: /supplied more than once/ },
+    { name: 'bad checksum', entries: [{ path: validEntries[0].path, content: 'HELLO MAIL' }, validEntries[1]], error: /does not match its manifest checksum/ },
+  ];
+  for (const { name, entries, error } of cases) {
+    await assert.rejects(() => adapter.writeArchive({ manifest, entries }), error, name);
+  }
+  assert.deepEqual(await adapter.listArchives({ tenantId: 'acme', userId: 'alice' }), []);
+});
+
+test('writeArchive rejects a size that does not match the manifest', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-size-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const { manifest } = sampleManifest('archive-021');
+  // Same checksum, wrong declared size: the checksum check passes, the size check must fail.
+  const wrongSize = { ...manifest, entries: manifest.entries.map((member) => ({ ...member, bytes: member.bytes + 1 })) };
+  await assert.rejects(() => adapter.writeArchive({ manifest: wrongSize, entries: validEntries }), /does not match its manifest size/);
+  assert.deepEqual(await adapter.listArchives({ tenantId: 'acme', userId: 'alice' }), []);
+});
+
+test('writeArchive rejects a manifest that declares one path twice', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-dupdecl-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const { manifest } = sampleManifest('archive-022');
+  const duplicated = { ...manifest, entries: [manifest.entries[0], manifest.entries[0]] };
+  await assert.rejects(() => adapter.writeArchive({ manifest: duplicated, entries: [validEntries[0]] }), /declares entry .* more than once/);
+});
+
+test('a failed write leaves no incomplete archive and no staging directory in list results', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-failure-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const scope = createUserBackupScope({ session, issuedAt: '2026-08-22T10:00:00Z' });
+  // Path "a" is a file, so writing "a/b" fails with a real filesystem error after "a" is written.
+  const entries = [
+    { resource: 'mail' as const, path: 'a', bytes: 1, sha256: sha256Hex('1') },
+    { resource: 'mail' as const, path: 'a/b', bytes: 1, sha256: sha256Hex('2') },
+  ];
+  const manifest = createArchiveManifest({ scope, entries, archiveId: 'archive-023' });
+
+  await assert.rejects(() => adapter.writeArchive({ manifest, entries: [{ path: 'a', content: '1' }, { path: 'a/b', content: '2' }] }));
+  assert.deepEqual(await adapter.listArchives({ tenantId: 'acme', userId: 'alice' }), []);
+  assert.deepEqual(await readdir(join(basePath, 'acme', 'alice')), [], 'staging directory must be cleaned up');
+});
+
+test('writeArchive refuses an existing archive ID and keeps the earlier valid archive', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-existing-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const { manifest } = sampleManifest('archive-024');
+  await adapter.writeArchive({ manifest, entries: validEntries });
+
+  await assert.rejects(() => adapter.writeArchive({ manifest, entries: validEntries }), /already exists/);
+  assert.deepEqual(await adapter.listArchives({ tenantId: 'acme', userId: 'alice' }), ['archive-024']);
+  const bytes = await adapter.readEntry({ tenantId: 'acme', userId: 'alice', archiveId: 'archive-024', path: 'mail/INBOX/0001.eml' });
+  assert.equal(bytes.toString('utf8'), 'hello mail');
+});
+
+test('listArchives skips staging directories and directories without a manifest', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-list-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const { manifest } = sampleManifest('archive-025');
+  await adapter.writeArchive({ manifest, entries: validEntries });
+  await mkdir(join(basePath, 'acme', 'alice', '.staging-leftover'), { recursive: true });
+  await mkdir(join(basePath, 'acme', 'alice', 'archive-broken'), { recursive: true });
+
+  assert.deepEqual(await adapter.listArchives({ tenantId: 'acme', userId: 'alice' }), ['archive-025']);
+});
+
+test('a published archive passes restore integrity checks', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-restore-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const { manifest } = sampleManifest('archive-026');
+  await adapter.writeArchive({ manifest, entries: validEntries });
+
+  const location = { tenantId: 'acme', userId: 'alice', archiveId: 'archive-026' };
+  const stored = await adapter.readManifest(location);
+  const contentByPath: Record<string, Buffer> = {};
+  for (const member of stored.entries) contentByPath[member.path] = await adapter.readEntry({ ...location, path: member.path });
+  assert.equal(verifyArchiveManifest(stored, contentByPath).complete, true);
 });
 
 test('encrypted metadata round-trips through disk storage and decrypts back to the original value', async (t) => {
