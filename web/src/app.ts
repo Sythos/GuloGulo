@@ -204,10 +204,20 @@ function renderAuthenticationView(documentRef: Document, authenticated: boolean)
   return authenticated ? 'signed-in' : 'signed-out';
 }
 
-/** True only when the server confirms the logout (HTTP 2xx) or reports that no session exists (HTTP 401). */
+/**
+ * True only when the server confirms the logout (HTTP 2xx) or reports that no session exists (HTTP 401).
+ * After a CSRF_INVALID rejection, the function gets a new token from GET /session and sends the logout one more time.
+ */
 async function requestLogout(api: Pick<ApiClient, 'request'>): Promise<boolean> {
+  const submit = () => api.request('/session/logout', { method: 'POST', body: {} });
   try {
-    await api.request('/session/logout', { method: 'POST', body: {} });
+    try {
+      await submit();
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 'CSRF_INVALID') throw error;
+      await api.request('/session');
+      await submit();
+    }
     return true;
   } catch (error) {
     return error instanceof ApiError && error.status === 401;

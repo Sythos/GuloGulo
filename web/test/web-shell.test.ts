@@ -215,6 +215,58 @@ assert.equal(serverSessionActive, false);
 await assert.rejects(() => logoutApi.request('/session'), (error: unknown) => (error as { status?: number }).status === 401);
 assert.equal(await app.requestLogout(logoutApi), true, 'HTTP 401 means that no session exists');
 
+// An expired CSRF token must be refreshed through GET /session before one more logout request.
+function createCsrfLogoutCase(options: { logoutAlwaysRejected?: boolean; sessionNetworkError?: boolean; logoutStatus?: number; logoutCode?: string } = {}) {
+  const expiredToken = 'E'.repeat(43);
+  const meta: ElementLike = { content: expiredToken };
+  const urls: string[] = [];
+  const state = { sessionActive: true };
+  const respond = (status: number, body: unknown): FetchResponse => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name === 'content-type' ? 'application/json' : null },
+    json: async () => body,
+  });
+  const fetchFn: FetchLike = async (url, fetchOptions) => {
+    urls.push(url);
+    if (url === '/api/session/logout') {
+      const sent = (fetchOptions.headers as { get: (name: string) => string | null }).get('x-csrf-token');
+      if (options.logoutStatus !== undefined) return respond(options.logoutStatus, { error: { code: options.logoutCode ?? 'OTHER', message: 'rejected' } });
+      if (options.logoutAlwaysRejected || sent !== csrfToken) return respond(403, { error: { code: 'CSRF_INVALID', message: 'The request could not be verified.' } });
+      state.sessionActive = false;
+      return respond(200, { authenticated: false });
+    }
+    if (options.sessionNetworkError) throw new TypeError('network down');
+    return respond(200, { user: { email: 'alice@gulogulo.test' }, csrfToken });
+  };
+  const csrfApi = app.createApiClient({
+    fetchFn,
+    documentRef: { body: { dataset: {} }, querySelector: (selector: string) => selector === 'meta[name="csrf-token"]' ? meta : null },
+    config: { apiBase: '/api' },
+  });
+  return { csrfApi, urls, state };
+}
+
+const expiredCase = createCsrfLogoutCase();
+assert.equal(await app.requestLogout(expiredCase.csrfApi), true, 'an expired CSRF token is refreshed and the logout is sent again');
+assert.equal(expiredCase.state.sessionActive, false);
+assert.deepEqual(expiredCase.urls, ['/api/session/logout', '/api/session', '/api/session/logout']);
+
+const rejectedCase = createCsrfLogoutCase({ logoutAlwaysRejected: true });
+assert.equal(await app.requestLogout(rejectedCase.csrfApi), false, 'a repeated CSRF rejection does not confirm the logout');
+assert.equal(rejectedCase.state.sessionActive, true);
+assert.equal(rejectedCase.urls.filter((url) => url === '/api/session/logout').length, 2);
+
+const refreshFailureCase = createCsrfLogoutCase({ sessionNetworkError: true });
+assert.equal(await app.requestLogout(refreshFailureCase.csrfApi), false, 'a failed token refresh does not confirm the logout');
+assert.equal(refreshFailureCase.state.sessionActive, true);
+
+for (const variant of [{ logoutStatus: 500, logoutCode: 'INTERNAL' }, { logoutStatus: 403, logoutCode: 'FORBIDDEN' }]) {
+  const otherCase = createCsrfLogoutCase(variant);
+  assert.equal(await app.requestLogout(otherCase.csrfApi), false);
+  assert.deepEqual(otherCase.urls, ['/api/session/logout'], 'other errors do not refresh the token');
+}
+
 const config = app.buildWebConfig({
   body: { dataset: {
     apiBase: '/api',
