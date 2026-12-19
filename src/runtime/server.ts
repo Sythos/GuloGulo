@@ -47,6 +47,10 @@ export interface ApiResourceContext {
   readonly domain: string | undefined;
   readonly mailCredentials: { readonly mailAddress: string; readonly password: string } | null;
   readonly logger: RuntimeLogger;
+  /** Folder or search the web UI asked for; absent means the default inbox listing. */
+  readonly mailQuery?: { readonly folder: string; readonly search: string };
+  /** DAV service the web UI asked about; absent means the full discovery document. */
+  readonly discoveryService?: 'caldav' | 'carddav';
 }
 type ApiResource = (scope: ApiScope, context: ApiResourceContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
 type ApiResources = Record<ApiResourceName, ApiResource>;
@@ -176,6 +180,41 @@ const API_GET_ROUTES = new Map<string, ApiResourceName>([
   ['/api/contacts', 'contacts'],
   ['/api/discovery', 'discovery'],
 ]);
+
+const MAIL_FOLDER_PATH = /^\/api\/mail\/folders\/([^/]+)$/u;
+const MAIL_FOLDERS = new Set(['inbox', 'starred', 'sent', 'drafts', 'trash', 'archive']);
+const MAIL_SEARCH_MAX_LENGTH = 200;
+const DISCOVERY_SERVICE_PATHS = new Map<string, 'caldav' | 'carddav'>([
+  ['/api/discovery/caldav', 'caldav'],
+  ['/api/discovery/carddav', 'carddav'],
+]);
+
+interface ApiGetRoute {
+  readonly resource: ApiResourceName;
+  readonly mailQuery?: { readonly folder: string; readonly search: string };
+  readonly discoveryService?: 'caldav' | 'carddav';
+}
+
+/** Resolves the read-only API paths the web UI calls: the plain resource paths plus folder, search and per-service discovery. */
+function resolveApiGetRoute(path: string, request: IncomingMessage): ApiGetRoute | null {
+  const plain = API_GET_ROUTES.get(path);
+  if (plain !== undefined) return { resource: plain };
+  const service = DISCOVERY_SERVICE_PATHS.get(path);
+  if (service !== undefined) return { resource: 'discovery', discoveryService: service };
+  const folderMatch = MAIL_FOLDER_PATH.exec(path);
+  if (folderMatch !== null) {
+    let folder: string;
+    try { folder = decodeURIComponent(folderMatch[1]).toLowerCase(); } catch { return null; }
+    return MAIL_FOLDERS.has(folder) ? { resource: 'mail', mailQuery: { folder, search: '' } } : null;
+  }
+  if (path === '/api/mail/search') {
+    let search: string | null;
+    try { search = new URL(request.url ?? '/', 'http://gulogulo.invalid').searchParams.get('q'); } catch { return null; }
+    const trimmed = search?.trim() ?? '';
+    return trimmed.length > 0 && trimmed.length <= MAIL_SEARCH_MAX_LENGTH ? { resource: 'mail', mailQuery: { folder: 'inbox', search: trimmed } } : null;
+  }
+  return null;
+}
 
 // process.versions.bun only exists when the process is actually running
 // under Bun (https://bun.com), never under Node.js - this is Bun's own
@@ -319,6 +358,9 @@ function routeName(path: string | null): string {
   if (path === '/api/session/logout') return '/api/session/logout';
   if (path === '/api/session') return '/api/session';
   if (path !== null && API_GET_ROUTES.has(path)) return `/api/${API_GET_ROUTES.get(path)}`;
+  if (path !== null && DISCOVERY_SERVICE_PATHS.has(path)) return '/api/discovery';
+  if (path !== null && MAIL_FOLDER_PATH.test(path)) return '/api/mail/folders';
+  if (path === '/api/mail/search') return '/api/mail/search';
   if (path === '/api/mail/send') return '/api/mail/send';
   if (path !== null) {
     const mailMessage = MAIL_MESSAGE_PATH.exec(path);
@@ -1837,14 +1879,15 @@ export function createRuntimeServer({
       return;
     }
 
-    if (API_GET_ROUTES.has(path)) {
+    const apiGetRoute = resolveApiGetRoute(path, request);
+    if (apiGetRoute !== null) {
       if (method !== 'GET' && method !== 'HEAD') {
         response.setHeader('allow', 'GET, HEAD');
         finish(405, responsePayload(runtime, 'method_not_allowed', requestDetails, { allow: ['GET', 'HEAD'] }));
         return;
       }
       if (session === null) { unauthorized(); return; }
-      const resourceName = API_GET_ROUTES.get(path)!;
+      const resourceName = apiGetRoute.resource;
       try {
         const mailAddress = runtime.sessionMailAddress.get(session.sessionId);
         const mailPassword = runtime.webSecurity.mailCredentials.get(session.sessionId);
@@ -1856,6 +1899,8 @@ export function createRuntimeServer({
           domain: session.domain,
           mailCredentials: mailAddress === undefined || mailPassword === null ? null : { mailAddress, password: mailPassword },
           logger: scopedLogger,
+          ...(apiGetRoute.mailQuery === undefined ? {} : { mailQuery: apiGetRoute.mailQuery }),
+          ...(apiGetRoute.discoveryService === undefined ? {} : { discoveryService: apiGetRoute.discoveryService }),
         });
         const directResource = resourceName === 'mail'
           ? { messages: Array.isArray(data?.messages) ? data.messages : [] }
@@ -1863,7 +1908,7 @@ export function createRuntimeServer({
             ? { events: Array.isArray(data?.events) ? data.events : [] }
             : resourceName === 'contacts'
               ? { contacts: Array.isArray(data?.contacts) ? data.contacts : [] }
-              : { services: Array.isArray(data?.services) ? data.services : [] };
+              : { services: Array.isArray(data?.services) ? data.services : [], ...(typeof data?.available === 'boolean' ? { available: data.available } : {}) };
         finish(200, responsePayload(runtime, 'ok', requestDetails, {
           scope: { tenantId: session.tenantId, userId: session.userId },
           ...directResource,

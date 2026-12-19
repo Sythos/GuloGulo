@@ -14,11 +14,14 @@
 import type { ImapClient, ImapMessageSummary } from '../core/mail/imap-client.ts';
 import { buildDiscoveryDocument } from '../core/dav/discovery/index.ts';
 import type { DavStore, MailClientFactories } from '../platform/contract/platform-adapter.ts';
+import { FOLDER_MAILBOXES } from './mail-routes.ts';
 
 interface ApiScope { tenantId: string; userId: string; role: string }
 interface ApiContext {
   readonly domain: string | undefined;
   readonly mailCredentials: { readonly mailAddress: string; readonly password: string } | null;
+  readonly mailQuery?: { readonly folder: string; readonly search: string };
+  readonly discoveryService?: 'caldav' | 'carddav';
 }
 type ApiResource = (scope: ApiScope, context: ApiContext) => Promise<Record<string, unknown>>;
 export interface ProductionApiResources {
@@ -40,7 +43,6 @@ export interface ProductionApiResourceOptions {
 }
 
 const DEFAULT_MAIL_PAGE_SIZE = 50;
-const MAIL_FOLDER = 'INBOX';
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -79,6 +81,13 @@ export function createProductionApiResources({
 
   const resources: ProductionApiResources = {
     async mail(_scope, context) {
+      const folderKey = context.mailQuery?.folder ?? 'inbox';
+      const search = (context.mailQuery?.search ?? '').toLowerCase();
+      const mailFolder = FOLDER_MAILBOXES[folderKey];
+      if (mailFolder === undefined) throw resourceError('unknown mail folder', 'MAIL_FOLDER_UNKNOWN');
+      // `starred` is the INBOX filtered by the \Flagged flag; search matches the newest page only.
+      const mailbox = folderKey === 'starred' ? FOLDER_MAILBOXES.inbox : mailFolder;
+      const idPrefix = folderKey === 'inbox' || folderKey === 'starred' ? '' : `${folderKey}:`;
       if (createImapClient === undefined) throw resourceError('mail backend is not configured', 'MAIL_BACKEND_UNAVAILABLE');
       const credentials = context.mailCredentials;
       if (credentials === null) throw resourceError('session has no mailbox credentials', 'MAIL_CREDENTIALS_UNAVAILABLE');
@@ -93,17 +102,21 @@ export function createProductionApiResources({
         await client.connect();
         connected = true;
         await client.login(credentials.mailAddress, credentials.password);
-        const status = await client.select(MAIL_FOLDER);
+        const status = await client.select(mailbox);
         const summaries: readonly ImapMessageSummary[] = status.exists === 0
           ? []
           : await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
+        const selected = summaries.filter((summary) => {
+          if (folderKey === 'starred' && !summary.flags.some((flag) => flag.toLowerCase() === '\\flagged')) return false;
+          return search === '' || [summary.subject, summary.from, summary.to].some((field) => (field ?? '').toLowerCase().includes(search));
+        });
         return {
-          folder: MAIL_FOLDER,
+          folder: mailbox,
           total: status.exists,
-          messages: summaries.map((summary) => ({
-            id: String(summary.uid),
+          messages: selected.map((summary) => ({
+            id: `${idPrefix}${summary.uid}`,
             uid: summary.uid,
-            folder: MAIL_FOLDER,
+            folder: mailbox,
             from: summary.from,
             to: summary.to,
             subject: summary.subject,
@@ -182,13 +195,18 @@ export function createProductionApiResources({
       };
     },
 
-    async discovery(scope) {
+    async discovery(scope, context) {
       if (discoveryContract === undefined) throw resourceError('discovery contract is not configured', 'DISCOVERY_UNAVAILABLE');
       // Throws when the contract belongs to another tenant, so no cross-tenant document is ever returned.
       const document = buildDiscoveryDocument(discoveryContract, { tenantId: scope.tenantId });
+      const services = Object.entries(record(document.services))
+        .filter(([name]) => context.discoveryService === undefined || name === context.discoveryService)
+        .map(([name, endpoint]) => ({ name, ...record(endpoint) }));
       return {
         domain: document.domain,
-        services: Object.entries(record(document.services)).map(([name, endpoint]) => ({ name, ...record(endpoint) })),
+        services,
+        // The per-service check answers "is this service published for the tenant".
+        ...(context.discoveryService === undefined ? {} : { available: services.length > 0 }),
       };
     },
   };
