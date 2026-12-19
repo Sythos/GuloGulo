@@ -270,6 +270,12 @@ assert.equal(FakeEventSource.instances[0].closed, true);
 
 const html = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 const css = await readFile(resolve(webDirectory, 'styles.css'), 'utf8');
+// The mail list, folder and search requests must use the one route the production server serves.
+const appSource = await readFile(resolve(webDirectory, 'src/app.ts'), 'utf8');
+assert.match(appSource, /api\.request\(`\/mail\/messages\?\$\{params\.toString\(\)\}`\)/);
+assert.equal(appSource.includes('/mail/search'), false);
+assert.equal(appSource.includes('/mail/folders/'), false);
+assert.match(html, /data-folder="starred" disabled aria-disabled="true"/);
 assert.match(html, /Content-Security-Policy/);
 assert.match(html, /id="login-form"/);
 assert.match(html, /name="email"/);
