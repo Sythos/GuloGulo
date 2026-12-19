@@ -69,6 +69,8 @@ class FakeSmtp implements SmtpClient {
   static instances: FakeSmtp[] = [];
   static rejectRecipient: string | null = null;
   static failConnect = false;
+  static dataError: Error | null = null;
+  static quitError: Error | null = null;
   readonly tls = 'starttls' as const;
   readonly calls: string[] = [];
   payload = '';
@@ -89,8 +91,17 @@ class FakeSmtp implements SmtpClient {
     if (address === FakeSmtp.rejectRecipient) throw new SmtpCommandError({ code: 550, lines: ['550 no such user'], message: 'no such user' });
     return ok();
   }
-  async data(content: string | Buffer) { this.calls.push('data'); this.payload = String(content); return ok(); }
-  async quit() { this.calls.push('quit'); return ok(); }
+  async data(content: string | Buffer) {
+    this.calls.push('data');
+    this.payload = String(content);
+    if (FakeSmtp.dataError !== null) throw FakeSmtp.dataError;
+    return ok();
+  }
+  async quit() {
+    this.calls.push('quit');
+    if (FakeSmtp.quitError !== null) throw FakeSmtp.quitError;
+    return ok();
+  }
   close(): void { this.calls.push('close'); }
 }
 
@@ -101,6 +112,8 @@ function reset(): void {
   FakeSmtp.instances = [];
   FakeSmtp.rejectRecipient = null;
   FakeSmtp.failConnect = false;
+  FakeSmtp.dataError = null;
+  FakeSmtp.quitError = null;
 }
 
 function makeRuntime() {
@@ -263,6 +276,61 @@ test('send submits as the session mailbox, requires CSRF and validates input', a
     const backend = await send(runtime, '/api/mail/send', { method: 'POST', headers: { cookie, 'x-csrf-token': token }, body });
     assert.equal(backend.statusCode, 502);
     assert.equal(jsonObject(backend.body.error).code, 'MAIL_BACKEND_UNAVAILABLE');
+    assert.ok(!logs().includes(PASSWORD));
+    assert.ok(!logs().includes('private text'));
+  } finally {
+    await stopServer(runtime);
+  }
+});
+
+test('send keeps SMTP acceptance separate from connection close errors', async () => {
+  reset();
+  const { runtime, logs } = makeRuntime();
+  await startServer(runtime);
+  try {
+    const { cookie, csrf } = await signIn(runtime, 'alice@acme.example');
+    const body = { to: 'bob@other.example', subject: 'Hi', text: 'private text' };
+    let token = csrf;
+    const post = async () => {
+      const response = await send(runtime, '/api/mail/send', { method: 'POST', headers: { cookie, 'x-csrf-token': token }, body });
+      if (typeof response.body.csrfToken === 'string') token = response.body.csrfToken;
+      return response;
+    };
+
+    // DATA accepted, then QUIT fails or the socket closes: the message is accepted, not a failed send.
+    for (const failure of [new Error('QUIT failed'), Object.assign(new Error('socket closed'), { code: 'CONNECTION_CLOSED' })]) {
+      FakeSmtp.quitError = failure;
+      const accepted = await post();
+      assert.equal(accepted.statusCode, 202);
+      assert.equal(accepted.body.accepted, true);
+      assert.equal(FakeSmtp.instances.at(-1)?.calls.at(-1), 'close');
+    }
+    FakeSmtp.quitError = null;
+
+    // A permanent rejection of DATA is final.
+    FakeSmtp.dataError = new SmtpCommandError({ code: 554, lines: ['554 policy'], message: 'policy' });
+    const permanent = await post();
+    assert.equal(permanent.statusCode, 422);
+    assert.equal(jsonObject(permanent.body.error).code, 'MESSAGE_REJECTED');
+
+    // A temporary rejection of DATA is a retryable backend failure.
+    FakeSmtp.dataError = new SmtpCommandError({ code: 451, lines: ['451 try later'], message: 'try later' });
+    const temporary = await post();
+    assert.equal(temporary.statusCode, 502);
+    assert.equal(jsonObject(temporary.body.error).code, 'MAIL_BACKEND_UNAVAILABLE');
+
+    // The connection fails before the final DATA reply: the result is unknown and not retryable.
+    FakeSmtp.dataError = Object.assign(new Error('connection lost'), { code: 'DATA_OUTCOME_UNKNOWN' });
+    const unknown = await post();
+    assert.equal(unknown.statusCode, 504);
+    assert.equal(jsonObject(unknown.body.error).code, 'MESSAGE_DELIVERY_UNKNOWN');
+    assert.ok(!FakeSmtp.instances.at(-1)?.calls.includes('quit'));
+
+    // A connection loss before DATA is a plain backend failure.
+    FakeSmtp.dataError = null;
+    FakeSmtp.failConnect = true;
+    assert.equal(jsonObject((await post()).body.error).code, 'MAIL_BACKEND_UNAVAILABLE');
+
     assert.ok(!logs().includes(PASSWORD));
     assert.ok(!logs().includes('private text'));
   } finally {

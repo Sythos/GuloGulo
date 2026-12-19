@@ -12,7 +12,7 @@ import { composeMessage } from '../core/mail/message-composer.ts';
 import type { OutgoingMessageInput } from '../core/mail/message-composer.ts';
 import { parseMessage } from '../core/mail/message-parser.ts';
 import type { ParsedMessage } from '../core/mail/message-parser.ts';
-import { SmtpCommandError } from '../core/mail/smtp-client.ts';
+import { SMTP_DATA_OUTCOME_UNKNOWN, SmtpCommandError } from '../core/mail/smtp-client.ts';
 import type { SmtpClient } from '../core/mail/smtp-client.ts';
 
 export const SEND_BODY_MAX_BYTES = 512 * 1024;
@@ -128,9 +128,12 @@ export async function submitMessage(clients: MailRouteClients, credentials: Mail
     await client.mailFrom(credentials.mailAddress);
     for (const recipient of input.recipients) await client.rcptTo(recipient);
     await client.data(payload);
-    await client.quit();
   } catch (error) {
     client.close();
+    // The server did not confirm the message: the result is unknown, so the route must not invite a retry.
+    if (errorCode(error) === SMTP_DATA_OUTCOME_UNKNOWN) {
+      throw new MailRouteError(504, 'MESSAGE_DELIVERY_UNKNOWN', 'The mail server did not confirm the message. Check the Sent folder before you send it again.');
+    }
     // A permanent refusal (bad recipient, policy) is the sender's to fix; everything else is a backend problem.
     if (error instanceof SmtpCommandError && !error.temporary) {
       throw new MailRouteError(422, 'MESSAGE_REJECTED', 'The mail server rejected the message.');
@@ -139,5 +142,11 @@ export async function submitMessage(clients: MailRouteClients, credentials: Mail
       throw new MailRouteError(502, 'MAIL_AUTHENTICATION_FAILED', 'The mail server did not accept the account credentials.');
     }
     throw BACKEND_UNAVAILABLE();
+  }
+  // The server accepted the message. A QUIT or socket close error now only concerns the connection.
+  try {
+    await client.quit();
+  } catch {
+    client.close();
   }
 }
