@@ -12,6 +12,7 @@ type Metadata = Record<string, string | number | boolean>;
 type WebConfig = { [K in keyof typeof DEFAULT_WEB_CONFIG]: string };
 type ApiOptions = Omit<RequestInit, 'body'> & { body?: unknown };
 type BrowserEnvironment = Pick<Window, 'fetch' | 'localStorage' | 'setInterval' | 'clearInterval'> & {
+  navigator?: { credentials?: CredentialsContainer };
   Intl?: typeof Intl;
   EventSource?: typeof EventSource;
 };
@@ -71,6 +72,21 @@ function errorDetails(value: unknown): { message?: string; code?: string; status
     ...(typeof candidate.code === 'string' ? { code: candidate.code } : {}),
     ...(typeof candidate.status === 'number' ? { status: candidate.status } : {}),
   };
+}
+
+function base64UrlToBytes(value: unknown) {
+  const text = typeof value === 'string' ? value.replace(/-/gu, '+').replace(/_/gu, '/') : '';
+  const binary = atob(text.padEnd(Math.ceil(text.length / 4) * 4, '='));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function bytesToBase64Url(value: ArrayBuffer | null | undefined) {
+  if (!value) return '';
+  let binary = '';
+  for (const byte of new Uint8Array(value)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '');
 }
 
 const DEFAULT_WEB_CONFIG = Object.freeze({
@@ -472,7 +488,7 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     mailAutoRefreshTimer: undefined,
   };
 
-  function get(selector: '#login-submit' | '#calendar-discovery-button' | '#contacts-discovery-button'): HTMLButtonElement | null;
+  function get(selector: '#login-submit' | '#mfa-passkey-button' | '#calendar-discovery-button' | '#contacts-discovery-button'): HTMLButtonElement | null;
   function get(selector: '#login-password' | '#mfa-code' | '#mfa-use-recovery' | '#compose-to' | '#compose-subject'): HTMLInputElement | null;
   function get(selector: '#compose-dialog' | '#preferences-dialog' | '#about-dialog'): HTMLDialogElement | null;
   function get(selector: '#message-date'): HTMLTimeElement | null;
@@ -535,8 +551,15 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     if (code) code.value = '';
     const enroll = get('#mfa-enroll');
     if (enroll) enroll.hidden = true;
+    const passkeyRow = get('#mfa-passkey');
+    if (passkeyRow) passkeyRow.hidden = !passkey;
+    const totpRow = get('#mfa-totp');
+    if (totpRow) totpRow.hidden = !totp;
+    if (passkey) {
+      setText('#mfa-passkey-text', passkey.enrolled ? 'Use your security key or passkey to continue.' : 'Register a security key or passkey to continue.');
+    }
     if (!totp) {
-      if (passkey) setMfaError('This account also requires a security key, which this page cannot use yet. Contact your administrator.');
+      get('#mfa-passkey-button')?.focus?.();
       return;
     }
     if (!totp.enrolled) void beginTotpEnrollment();
@@ -576,37 +599,126 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
           code: asString(data.get('code')).trim(),
         },
       });
-      if (payload?.mfaRequired === true) {
-        showMfa(payload);
-        return;
-      }
-      const codes = Array.isArray(payload.recoveryCodes) ? payload.recoveryCodes.map((code: unknown) => asString(code)) : [];
-      state.mfa = undefined;
-      if (codes.length === 0) {
-        await enterWorkspace(payload);
-        return;
-      }
-      const list = get('#mfa-recovery-list');
-      if (list) {
-        list.replaceChildren(...codes.map((code) => {
-          const item = documentRef.createElement('li');
-          const text = documentRef.createElement('code');
-          text.textContent = code;
-          item.append(text);
-          return item;
-        }));
-      }
-      showLoginStep('recovery');
-      state.mfa = { token: '', pending: payload };
-      get('#mfa-recovery-continue')?.focus?.();
+      await finishMfaStep(payload);
     } catch (error) {
-      if (errorDetails(error).code === 'MFA_CHALLENGE_INVALID') {
-        state.mfa = undefined;
-        showLogin({ message: 'Your sign-in expired. Sign in again.' });
-        return;
+      reportMfaFailure(error, 'Verification failed. Check the code and try again.');
+    }
+  }
+
+  /** Handles the server answer of a second-factor step: another factor, the recovery codes, or the signed-in session. */
+  async function finishMfaStep(payload: JsonRecord) {
+    if (payload?.mfaRequired === true) {
+      showMfa(payload);
+      return;
+    }
+    const codes = Array.isArray(payload.recoveryCodes) ? payload.recoveryCodes.map((code: unknown) => asString(code)) : [];
+    state.mfa = undefined;
+    if (codes.length === 0) {
+      await enterWorkspace(payload);
+      return;
+    }
+    const list = get('#mfa-recovery-list');
+    if (list) {
+      list.replaceChildren(...codes.map((code) => {
+        const item = documentRef.createElement('li');
+        const text = documentRef.createElement('code');
+        text.textContent = code;
+        item.append(text);
+        return item;
+      }));
+    }
+    showLoginStep('recovery');
+    state.mfa = { token: '', pending: payload };
+    get('#mfa-recovery-continue')?.focus?.();
+  }
+
+  function reportMfaFailure(error: unknown, message: string) {
+    if (errorDetails(error).code === 'MFA_CHALLENGE_INVALID') {
+      state.mfa = undefined;
+      showLogin({ message: 'Your sign-in expired. Sign in again.' });
+      return;
+    }
+    setMfaError(errorDetails(error).status === 429 ? 'Too many attempts. Wait a moment and try again.' : message);
+    get('#mfa-error')?.focus?.();
+  }
+
+  /** Security key step: asks the server for the ceremony, runs it with the standard credential API, and sends the result back. */
+  async function submitPasskey() {
+    const credentials = windowRef.navigator?.credentials;
+    const token = state.mfa?.token;
+    const button = get('#mfa-passkey-button');
+    if (!credentials || !token) {
+      setMfaError('This browser cannot use a security key. Use another browser or contact your administrator.');
+      return;
+    }
+    setMfaError('');
+    if (button) button.disabled = true;
+    try {
+      const started = await api.request('/session/mfa/webauthn/options', { method: 'POST', body: { mfaToken: token } });
+      const ceremony = record(started.webauthn);
+      const options = record(ceremony.options);
+      const challenge = asString(options.challenge);
+      let body: JsonRecord;
+      if (ceremony.ceremony === 'registration') {
+        const rp = record(options.rp);
+        const user = record(options.user);
+        const created = await credentials.create({
+          publicKey: {
+            challenge: base64UrlToBytes(challenge),
+            rp: { id: asString(rp.id), name: asString(rp.name) },
+            user: { id: base64UrlToBytes(user.id), name: asString(user.name), displayName: asString(user.displayName) },
+            pubKeyCredParams: (Array.isArray(options.pubKeyCredParams) ? options.pubKeyCredParams : []).map((alg: unknown) => ({ type: 'public-key' as const, alg: Number(alg) })),
+            timeout: Number(options.timeout) || 300_000,
+            attestation: 'none',
+            authenticatorSelection: { userVerification: 'preferred' },
+          },
+        }) as PublicKeyCredential | null;
+        if (!created) throw new DOMException('No credential was created.', 'NotAllowedError');
+        const response = created.response as AuthenticatorAttestationResponse;
+        body = {
+          mfaToken: token,
+          challenge,
+          credentialId: bytesToBase64Url(created.rawId),
+          clientDataJSON: bytesToBase64Url(response.clientDataJSON),
+          authenticatorData: bytesToBase64Url(response.getAuthenticatorData()),
+          credentialPublicKey: bytesToBase64Url(response.getPublicKey()),
+          transports: (response.getTransports?.() ?? []).filter((transport) => ['usb', 'nfc', 'ble', 'internal', 'hybrid'].includes(transport)),
+          label: 'Security key',
+        };
+      } else {
+        const obtained = await credentials.get({
+          publicKey: {
+            challenge: base64UrlToBytes(challenge),
+            rpId: asString(options.rpId),
+            timeout: Number(options.timeout) || 300_000,
+            userVerification: options.userVerification === 'required' ? 'required' : 'preferred',
+            allowCredentials: records(options.allowCredentials).map((entry) => ({ type: 'public-key' as const, id: base64UrlToBytes(entry.id) })),
+          },
+        }) as PublicKeyCredential | null;
+        if (!obtained) throw new DOMException('No credential was returned.', 'NotAllowedError');
+        const response = obtained.response as AuthenticatorAssertionResponse;
+        body = {
+          mfaToken: token,
+          challenge,
+          credentialId: bytesToBase64Url(obtained.rawId),
+          clientDataJSON: bytesToBase64Url(response.clientDataJSON),
+          authenticatorData: bytesToBase64Url(response.authenticatorData),
+          signature: bytesToBase64Url(response.signature),
+        };
       }
-      setMfaError(errorDetails(error).status === 429 ? 'Too many attempts. Wait a moment and try again.' : 'Verification failed. Check the code and try again.');
-      get('#mfa-error')?.focus?.();
+      const payload = await api.request('/session/mfa/webauthn/complete', { method: 'POST', body });
+      await finishMfaStep(payload);
+    } catch (error) {
+      const name = error instanceof Error ? error.name : '';
+      if (name === 'NotAllowedError' || name === 'AbortError') {
+        // The user closed the prompt or it timed out: nothing was granted, so the same button starts it again.
+        setMfaError('The security key request was cancelled or timed out. Try again.');
+        get('#mfa-error')?.focus?.();
+      } else {
+        reportMfaFailure(error, 'The security key could not be verified. Try again.');
+      }
+    } finally {
+      if (button) button.disabled = false;
     }
   }
 
@@ -1165,6 +1277,7 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
   function bindEvents() {
     get('#login-form')?.addEventListener('submit', (event) => void submitLogin(event));
     get('#mfa-form')?.addEventListener('submit', (event) => void submitMfa(event));
+    get('#mfa-passkey-button')?.addEventListener('click', () => void submitPasskey());
     get('#mfa-cancel')?.addEventListener('click', () => showLogin());
     get('#mfa-recovery-continue')?.addEventListener('click', () => void finishRecoveryStep());
     get('#compose-button')?.addEventListener('click', () => get('#compose-dialog')?.showModal());
