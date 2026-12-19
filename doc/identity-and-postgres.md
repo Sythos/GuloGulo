@@ -124,6 +124,29 @@ quota. This check is performed by the Gulo Gulo application's state adapter
 and repeated by PostgreSQL constraints/RLS; it is not delegated to a client or
 a host-side script.
 
+## MFA factor state
+
+Set `GULOGULO_MFA_STATE_DIR` to an absolute path on a durable volume. All
+runtime instances must share it. The runtime then stores TOTP factors and
+recovery codes in `totp-factors.json` and `recovery-factors.json` in that
+directory. The files have mode `0600`.
+
+- Each write goes to disk before the request ends. Each read checks for a
+  change from another instance.
+- A lock file makes a check and a write one step. A recovery code and a TOTP
+  time step work once across all instances and after a restart.
+- Every record has a tenant and a user. A request for another scope fails.
+- Pending login challenges stay in memory. They do not survive a restart. The
+  user starts the login again.
+- A read or write error fails the MFA step. The runtime never skips MFA.
+- The sealing key for TOTP secrets comes from the secret reference
+  `mfa/protection-key`: 32 bytes, base64url. The runtime does not create a key.
+  It stops at start when the key is missing or invalid.
+- A new key makes stored TOTP secrets unreadable. Keep the old key, or let the
+  users enroll again. Online key rotation is not available.
+- Without `GULOGULO_MFA_STATE_DIR`, the runtime keeps MFA state in memory and
+  logs `mfa_state_not_persistent`.
+
 ## Failure behavior
 
 LDAP and PostgreSQL outages are visible to the dependency health contract and
