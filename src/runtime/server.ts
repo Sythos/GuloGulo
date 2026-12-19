@@ -22,7 +22,7 @@ import { probeImapIdleAvailability } from '../core/mail/imap-idle-probe.ts';
 import { createDefaultMfaGate, MfaUnavailableError, type MfaChallenge, type MfaGate, type MfaLoginInput } from './mfa.ts';
 import { MailInputError, validateOutgoing } from '../core/mail/message-composer.ts';
 import type { OutgoingMessageInput } from '../core/mail/message-composer.ts';
-import { archiveMessage, MailRouteError, readMessageDetail, SEND_BODY_MAX_BYTES, submitMessage } from './mail-routes.ts';
+import { archiveMessage, FOLDER_MAILBOXES, MailRouteError, readMessageDetail, SEND_BODY_MAX_BYTES, submitMessage } from './mail-routes.ts';
 import type { MailRouteClients } from './mail-routes.ts';
 
 type LoadedConfig = ReturnType<typeof loadConfig>;
@@ -311,6 +311,30 @@ function requestPath(request: IncomingMessage): string | null {
   } catch {
     return null;
   }
+}
+
+const MAIL_SEARCH_MAX_LENGTH = 200;
+// eslint-disable-next-line no-control-regex
+const MAIL_SEARCH_FORBIDDEN = /[\u0000-\u001f\u007f]/u;
+
+/** Reads and validates `?folder=` and `?q=` of a mail list request. Unknown folders and unsafe search text are rejected, never replaced by INBOX. */
+function parseMailListQuery(rawUrl: string | undefined): { query: { folder: string; search: string | null } } | { error: { code: string; message: string } } {
+  let params: URLSearchParams;
+  try {
+    params = new URL(rawUrl ?? '/', 'http://gulogulo.invalid').searchParams;
+  } catch {
+    return { error: { code: 'INVALID_REQUEST', message: 'The request could not be processed.' } };
+  }
+  const folder = (params.get('folder') ?? 'inbox').toLowerCase();
+  if (!Object.hasOwn(FOLDER_MAILBOXES, folder)) {
+    return { error: { code: 'INVALID_FOLDER', message: 'The folder is not supported.' } };
+  }
+  const rawSearch = params.get('q');
+  const search = rawSearch === null ? '' : rawSearch.trim();
+  if (search.length > MAIL_SEARCH_MAX_LENGTH || MAIL_SEARCH_FORBIDDEN.test(search)) {
+    return { error: { code: 'INVALID_QUERY', message: 'The search text is invalid.' } };
+  }
+  return { query: { folder, search: search.length === 0 ? null : search } };
 }
 
 function routeName(path: string | null): string {
@@ -1845,6 +1869,15 @@ export function createRuntimeServer({
       }
       if (session === null) { unauthorized(); return; }
       const resourceName = API_GET_ROUTES.get(path)!;
+      let mailQuery: { folder: string; search: string | null } | undefined;
+      if (resourceName === 'mail') {
+        const parsed = parseMailListQuery(request.url);
+        if ('error' in parsed) {
+          finish(400, responsePayload(runtime, 'error', requestDetails, { error: parsed.error }));
+          return;
+        }
+        mailQuery = parsed.query;
+      }
       try {
         const mailAddress = runtime.sessionMailAddress.get(session.sessionId);
         const mailPassword = runtime.webSecurity.mailCredentials.get(session.sessionId);
@@ -1855,6 +1888,7 @@ export function createRuntimeServer({
         }, {
           domain: session.domain,
           mailCredentials: mailAddress === undefined || mailPassword === null ? null : { mailAddress, password: mailPassword },
+          ...(mailQuery === undefined ? {} : { mailQuery }),
           logger: scopedLogger,
         });
         const directResource = resourceName === 'mail'

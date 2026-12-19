@@ -20,7 +20,7 @@ const MESSAGE_FETCH_MAX_BYTES = 1024 * 1024;
 const ARCHIVE_MAILBOX = 'Archive';
 const SMTP_CLIENT_HOSTNAME = 'localhost';
 const MESSAGE_ID_PATTERN = /^(?:(inbox|sent|drafts|trash|archive):)?([1-9]\d{0,9})$/u;
-const FOLDER_MAILBOXES: Readonly<Record<string, string>> = Object.freeze({
+export const FOLDER_MAILBOXES: Readonly<Record<string, string>> = Object.freeze({
   inbox: 'INBOX',
   sent: 'Sent',
   drafts: 'Drafts',

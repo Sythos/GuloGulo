@@ -58,6 +58,7 @@ class FakeImap implements ImapClient {
   }
   async select(mailbox: string) { this.calls.push(`select:${mailbox}`); return { exists: 1, uidNext: 8 }; }
   async fetchSummaries(): Promise<[]> { return []; }
+  async searchSummaries(): Promise<[]> { return []; }
   async fetchMessage(uid: number): Promise<ImapFetchedMessage | null> { this.calls.push(`fetch:${uid}`); return FakeImap.message; }
   async moveMessage(uid: number, destination: string): Promise<void> { this.calls.push(`move:${uid}:${destination}`); }
   async idle(): Promise<{ stop: () => Promise<void> }> { return { stop: async () => {} }; }

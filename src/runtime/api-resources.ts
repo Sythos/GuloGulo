@@ -14,11 +14,14 @@
 import type { ImapClient, ImapMessageSummary } from '../core/mail/imap-client.ts';
 import { buildDiscoveryDocument } from '../core/dav/discovery/index.ts';
 import type { DavStore, MailClientFactories } from '../platform/contract/platform-adapter.ts';
+import { FOLDER_MAILBOXES } from './mail-routes.ts';
 
 interface ApiScope { tenantId: string; userId: string; role: string }
 interface ApiContext {
   readonly domain: string | undefined;
   readonly mailCredentials: { readonly mailAddress: string; readonly password: string } | null;
+  /** Validated query of a mail list request: a folder key from `FOLDER_MAILBOXES` and an optional search text. */
+  readonly mailQuery?: { readonly folder: string; readonly search: string | null };
 }
 type ApiResource = (scope: ApiScope, context: ApiContext) => Promise<Record<string, unknown>>;
 export interface ProductionApiResources {
@@ -40,7 +43,7 @@ export interface ProductionApiResourceOptions {
 }
 
 const DEFAULT_MAIL_PAGE_SIZE = 50;
-const MAIL_FOLDER = 'INBOX';
+const DEFAULT_MAIL_FOLDER = 'inbox';
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -93,17 +96,32 @@ export function createProductionApiResources({
         await client.connect();
         connected = true;
         await client.login(credentials.mailAddress, credentials.password);
-        const status = await client.select(MAIL_FOLDER);
-        const summaries: readonly ImapMessageSummary[] = status.exists === 0
-          ? []
-          : await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
+        const folder = context.mailQuery?.folder ?? DEFAULT_MAIL_FOLDER;
+        const search = context.mailQuery?.search ?? null;
+        const mailbox = Object.hasOwn(FOLDER_MAILBOXES, folder) ? FOLDER_MAILBOXES[folder] : undefined;
+        if (mailbox === undefined) throw resourceError('mail folder is not supported', 'MAIL_FOLDER_UNSUPPORTED');
+        let status: { readonly exists: number };
+        try {
+          status = await client.select(mailbox);
+        } catch (error) {
+          // A folder the server has not created yet (for example Sent before the first send) is an empty folder.
+          if (mailbox !== 'INBOX' && error !== null && typeof error === 'object' && 'code' in error && error.code === 'COMMAND_REJECTED') {
+            return { folder, total: 0, search, messages: [] };
+          }
+          throw error;
+        }
+        let summaries: readonly ImapMessageSummary[];
+        if (status.exists === 0) summaries = [];
+        else if (search !== null) summaries = await client.searchSummaries(search, mailPageSize);
+        else summaries = await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
         return {
-          folder: MAIL_FOLDER,
+          folder,
           total: status.exists,
+          search,
           messages: summaries.map((summary) => ({
-            id: String(summary.uid),
+            id: folder === DEFAULT_MAIL_FOLDER ? String(summary.uid) : `${folder}:${summary.uid}`,
             uid: summary.uid,
-            folder: MAIL_FOLDER,
+            folder,
             from: summary.from,
             to: summary.to,
             subject: summary.subject,
