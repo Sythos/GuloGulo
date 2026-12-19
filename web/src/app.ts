@@ -78,8 +78,8 @@ const DEFAULT_WEB_CONFIG = Object.freeze({
   eventsPath: '/api/events',
   calendarPath: '/calendar/events',
   contactsPath: '/contacts',
-  caldavDiscoveryPath: '/discovery/caldav',
-  carddavDiscoveryPath: '/discovery/carddav',
+  caldavDiscoveryPath: '/discovery',
+  carddavDiscoveryPath: '/discovery',
   locale: 'en',
 });
 
@@ -101,6 +101,28 @@ const DISCOVERY_PATHS = Object.freeze({
   calendar: 'caldavDiscoveryPath',
   contacts: 'carddavDiscoveryPath',
 });
+
+const DISCOVERY_SERVICES = Object.freeze({
+  calendar: 'caldav',
+  contacts: 'carddav',
+});
+
+type DiscoveryState = 'available' | 'unavailable' | 'invalid';
+
+/**
+ * Reads one service from the `/api/discovery` response. The server lists only
+ * enabled services, so a missing entry means unavailable. A payload without a
+ * `services` array is invalid and never counts as successful discovery.
+ */
+function readDiscoveryService(payload: unknown, service: 'caldav' | 'carddav'): DiscoveryState {
+  const services = record(payload).services;
+  if (!Array.isArray(services)) return 'invalid';
+  const entries = services.filter((entry): entry is JsonRecord => entry !== null && typeof entry === 'object' && !Array.isArray(entry));
+  if (entries.length !== services.length) return 'invalid';
+  const entry = entries.find((candidate) => candidate.name === service);
+  if (entry === undefined) return 'unavailable';
+  return typeof entry.host === 'string' && entry.host !== '' ? 'available' : 'invalid';
+}
 
 const REALTIME_METADATA_KEYS = new Set([
   'eventId',
@@ -770,17 +792,16 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
       return;
     }
 
-    const details = record(discovery);
-    const ready = details.available === true || details.status === 'ready' || details.status === 'available';
-    const unavailable = details.available === false || details.status === 'unavailable' || details.status === 'error';
-    if (ready) {
+    const result = readDiscoveryService(discovery, DISCOVERY_SERVICES[view]);
+    if (result === 'available') {
       status.dataset.state = 'ready';
       status.textContent = `Automatic ${service} discovery is available.`;
-    } else if (unavailable) {
+    } else if (result === 'unavailable') {
       status.dataset.state = 'error';
-      status.textContent = `Automatic ${service} discovery is unavailable.`;
+      status.textContent = `Automatic ${service} discovery is unavailable: the server does not offer ${service}.`;
     } else {
-      status.textContent = `Automatic ${service} discovery responded without a readiness state.`;
+      status.dataset.state = 'error';
+      status.textContent = `Automatic ${service} discovery returned an invalid response.`;
     }
     manual.dataset.configState = 'manual-fallback';
     manual.textContent = 'Manual configuration remains available through the authenticated server API; credentials stay server-side.';
@@ -983,7 +1004,6 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
       const payload = await api.request(config.calendarPath);
       state.calendarEvents = records(payload.events);
       renderCalendarEvents(state.calendarEvents);
-      if (payload?.discovery !== undefined) renderDiscoveryStatus('calendar', payload.discovery);
       announce('Calendar updated.');
     } catch (error) {
       state.calendarEvents = [];
@@ -1006,7 +1026,6 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
       const payload = await api.request(config.contactsPath);
       state.contacts = records(payload.contacts);
       renderContacts(state.contacts);
-      if (payload?.discovery !== undefined) renderDiscoveryStatus('contacts', payload.discovery);
       announce('Contacts updated.');
     } catch (error) {
       state.contacts = [];
@@ -1286,8 +1305,9 @@ export {
   normaliseTimeZone,
   parseRealtimeMetadata,
   readAuthenticatedSession,
-  requestLogout,
+  readDiscoveryService,
   renderAuthenticationView,
+  requestLogout,
   sanitiseMessageHtml,
 };
 
