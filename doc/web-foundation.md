@@ -69,7 +69,7 @@ HSTS is intentionally not emitted by the application server. The edge proxy
 must add it only after HTTPS is actually enforced for the public hostname.
 
 The shell expects same-origin user endpoints such as `/api/session`,
-`/api/mail/folders/{folder}`, `/api/mail/messages/{id}`, `/api/mail/send`,
+`/api/mail/messages` (with the `folder` and `q` query), `/api/mail/messages/{id}`, `/api/mail/send`,
 `/api/preferences`, and `/api/events`. These are contracts for later server
 work; a browser URL or a value in `localStorage` never grants access to a
 mailbox.
