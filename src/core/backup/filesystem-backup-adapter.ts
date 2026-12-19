@@ -118,6 +118,16 @@ function pathSegment(value: string, name: string): string {
   return value;
 }
 
+/**
+ * Resolves the account directory segment. A null `userId` selects the reserved
+ * tenant-level segment. A real user ID always goes through `pathSegment`, whose
+ * pattern rejects a leading underscore, so it can never equal the reserved segment.
+ */
+function scopeSegment(userId: string | null | undefined): string {
+  if (userId === null || userId === undefined) return TENANT_SCOPE_SEGMENT;
+  return pathSegment(userId, 'userId');
+}
+
 function requireNonEmptyPath(value: string, name: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) throw new Error(`${name} must be a non-empty path`);
   return value;
@@ -213,7 +223,7 @@ export function createFilesystemBackupAdapter(options: FilesystemBackupAdapterOp
     return join(
       basePath,
       pathSegment(tenantId, 'tenantId'),
-      pathSegment(userId ?? TENANT_SCOPE_SEGMENT, 'userId'),
+      scopeSegment(userId),
       pathSegment(archiveId, 'archiveId'),
     );
   }
@@ -332,7 +342,7 @@ export function createFilesystemBackupAdapter(options: FilesystemBackupAdapterOp
   }
 
   async function listArchives(input: { readonly tenantId: string; readonly userId?: string | null }): Promise<readonly string[]> {
-    const dir = join(basePath, pathSegment(input.tenantId, 'tenantId'), pathSegment(input.userId ?? TENANT_SCOPE_SEGMENT, 'userId'));
+    const dir = join(basePath, pathSegment(input.tenantId, 'tenantId'), scopeSegment(input.userId));
     let names: string[];
     try {
       names = await readdir(dir);

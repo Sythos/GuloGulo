@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createArchiveManifest,
+  createProviderBackupScope,
   createUserBackupScope,
   decryptArchiveMetadata,
   encryptArchiveMetadata,
@@ -64,6 +65,77 @@ test('writeArchive really writes manifest and entry bytes to disk, and readManif
 
   const mailBytes = await adapter.readEntry({ tenantId: 'acme', userId: 'alice', archiveId: 'archive-001', path: 'mail/INBOX/0001.eml' });
   assert.equal(mailBytes.toString('utf8'), 'hello mail');
+});
+
+function tenantManifest(archiveId: string) {
+  const scope = createProviderBackupScope({
+    providerId: 'provider-1',
+    tenantId: 'acme',
+    encryptionKeyReference: 'kms/backup-key',
+    issuedAt: '2026-08-22T10:00:00Z',
+    expiresAt: '2026-08-23T10:00:00Z',
+  });
+  const entries = [{ resource: 'mail' as const, path: 'mail/INBOX/0001.eml', bytes: Buffer.byteLength('tenant mail'), sha256: sha256Hex('tenant mail') }];
+  return createArchiveManifest({ scope, entries, archiveId, createdAt: '2026-08-22T10:05:00Z' });
+}
+
+test('tenant-level archives (userId null) complete a write, list, read, and delete cycle', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-tenant-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const manifest = tenantManifest('archive-tenant-1');
+  assert.equal(manifest.userId, null);
+
+  const result = await adapter.writeArchive({ manifest, entries: [{ path: 'mail/INBOX/0001.eml', content: 'tenant mail' }] });
+  assert.equal(result.archiveDir, join(basePath, 'acme', '_tenant', 'archive-tenant-1'));
+
+  assert.deepEqual([...(await adapter.listArchives({ tenantId: 'acme', userId: null }))], ['archive-tenant-1']);
+  assert.deepEqual([...(await adapter.listArchives({ tenantId: 'acme' }))], ['archive-tenant-1']);
+  assert.deepEqual(await adapter.readManifest({ tenantId: 'acme', userId: null, archiveId: 'archive-tenant-1' }), manifest);
+  const bytes = await adapter.readEntry({ tenantId: 'acme', userId: null, archiveId: 'archive-tenant-1', path: 'mail/INBOX/0001.eml' });
+  assert.equal(bytes.toString('utf8'), 'tenant mail');
+
+  assert.deepEqual(await adapter.deleteArchive({ tenantId: 'acme', userId: null, archiveId: 'archive-tenant-1' }), { deleted: true });
+  assert.deepEqual([...(await adapter.listArchives({ tenantId: 'acme', userId: null }))], []);
+});
+
+test('user-level archives stay separate from tenant-level archives', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-scope-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  const user = sampleManifest('archive-user-1');
+  await adapter.writeArchive({
+    manifest: user.manifest,
+    entries: [{ path: 'mail/INBOX/0001.eml', content: 'hello mail' }, { path: 'calendar/home.ics', content: 'hello event' }],
+  });
+  await adapter.writeArchive({ manifest: tenantManifest('archive-tenant-2'), entries: [{ path: 'mail/INBOX/0001.eml', content: 'tenant mail' }] });
+
+  assert.deepEqual([...(await adapter.listArchives({ tenantId: 'acme', userId: 'alice' }))], ['archive-user-1']);
+  assert.deepEqual([...(await adapter.listArchives({ tenantId: 'acme', userId: null }))], ['archive-tenant-2']);
+});
+
+test('a real user ID cannot use the reserved tenant segment', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-reserved-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  await assert.rejects(() => adapter.listArchives({ tenantId: 'acme', userId: '_tenant' }), /not a safe filesystem path segment/);
+  await assert.rejects(() => adapter.readManifest({ tenantId: 'acme', userId: '_tenant', archiveId: 'archive-x' }), /not a safe filesystem path segment/);
+});
+
+test('invalid tenant, user, and archive IDs are rejected, including root escapes', async (t) => {
+  const basePath = await tempDir('gulogulo-backup-invalid-');
+  t.after(() => rm(basePath, { recursive: true, force: true }));
+  const adapter = createFilesystemBackupAdapter({ basePath });
+  for (const bad of ['..', '../x', 'a/b', '.hidden', '', '/abs']) {
+    await assert.rejects(() => adapter.listArchives({ tenantId: bad, userId: null }), /not a safe filesystem path segment/);
+    await assert.rejects(() => adapter.listArchives({ tenantId: 'acme', userId: bad }), /not a safe filesystem path segment/);
+    await assert.rejects(() => adapter.readManifest({ tenantId: 'acme', userId: null, archiveId: bad }), /not a safe filesystem path segment/);
+    await assert.rejects(() => adapter.deleteArchive({ tenantId: 'acme', userId: null, archiveId: bad }), /not a safe filesystem path segment/);
+  }
+  await assert.rejects(
+    () => adapter.readEntry({ tenantId: 'acme', userId: null, archiveId: 'archive-x', path: '../../escape.eml' }),
+    /escapes its storage directory/,
+  );
 });
 
 test('writeArchive rejects entry content that does not match the manifest checksum', async (t) => {
