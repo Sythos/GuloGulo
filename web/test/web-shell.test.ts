@@ -26,6 +26,7 @@ type AppModule = {
   readonly readAuthenticatedSession: (payload: unknown) => { readonly user: { readonly email: string } } | undefined;
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
+  readonly readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => 'available' | 'unavailable' | 'invalid';
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
   readonly createEventStream: (options: Record<string, unknown>) => { close: () => void };
 };
@@ -185,15 +186,50 @@ const config = app.buildWebConfig({
     eventsPath: '/api/events',
     calendarPath: '/calendar/events',
     contactsPath: '/contacts',
-    caldavDiscoveryPath: '/discovery/caldav',
-    carddavDiscoveryPath: '/discovery/carddav',
+    caldavDiscoveryPath: '/discovery',
+    carddavDiscoveryPath: '/discovery',
   } },
   querySelector: () => null,
 });
 assert.equal(config.calendarPath, '/calendar/events');
 assert.equal(config.contactsPath, '/contacts');
-assert.equal(config.caldavDiscoveryPath, '/discovery/caldav');
-assert.equal(config.carddavDiscoveryPath, '/discovery/carddav');
+assert.equal(config.caldavDiscoveryPath, '/discovery');
+assert.equal(config.carddavDiscoveryPath, '/discovery');
+
+const discoveryPayload = {
+  domain: 'gulogulo.test',
+  services: [
+    { name: 'caldav', host: 'dav.gulogulo.test', port: 443 },
+    { name: 'imap', host: 'mail.gulogulo.test', port: 993 },
+  ],
+};
+assert.equal(app.readDiscoveryService(discoveryPayload, 'caldav'), 'available');
+assert.equal(app.readDiscoveryService(discoveryPayload, 'carddav'), 'unavailable');
+assert.equal(app.readDiscoveryService({ services: [] }, 'caldav'), 'unavailable');
+for (const invalidPayload of [null, [], 'text', 7, {}, { services: 'caldav' }, { available: true }, { status: 'ready' }, { services: [null] }, { services: [{ name: 'caldav' }] }]) {
+  assert.equal(app.readDiscoveryService(invalidPayload, 'caldav'), 'invalid');
+}
+
+const defaultHtml = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
+assert.match(defaultHtml, /data-caldav-discovery-path="\/discovery"/);
+assert.match(defaultHtml, /data-carddav-discovery-path="\/discovery"/);
+
+const discoveryCalls: string[] = [];
+const discoveryApi = app.createApiClient({
+  fetchFn: (async (url) => {
+    discoveryCalls.push(url);
+    return {
+      ok: false,
+      status: 503,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ error: { code: 'RESOURCE_UNAVAILABLE', message: 'The requested resource is unavailable.' } }),
+    };
+  }) satisfies FetchLike,
+  documentRef: fakeDocument,
+  config: { apiBase: '/api' },
+});
+await assert.rejects(() => discoveryApi.request(config.caldavDiscoveryPath), { status: 503 });
+assert.deepEqual(discoveryCalls, ['/api/discovery']);
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
