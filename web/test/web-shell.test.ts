@@ -24,6 +24,7 @@ type AppModule = {
   readonly formatMessageTime: (message: unknown, userTimeZone: string, locale?: string) => string;
   readonly parseRealtimeMetadata: (value: unknown) => Record<string, string> | undefined;
   readonly readAuthenticatedSession: (payload: unknown) => { readonly user: { readonly email: string } } | undefined;
+  readonly requestLogout: (api: { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> }) => Promise<boolean>;
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
@@ -179,6 +180,40 @@ await assert.rejects(
   { message: 'Request failed with HTTP 503', status: 503, code: '' },
 );
 
+// Logout must be confirmed by the server. A fake server keeps the session state for the checks.
+let serverSessionActive = true;
+let logoutMode: 'network-error' | 'server-error' | 'ok' = 'network-error';
+const logoutFetch: FetchLike = async (url) => {
+  const respond = (status: number, body: unknown): FetchResponse => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name === 'content-type' ? 'application/json' : null },
+    json: async () => body,
+  });
+  if (url === '/api/session/logout') {
+    if (logoutMode === 'network-error') throw new TypeError('network down');
+    if (logoutMode === 'server-error') return respond(500, { error: { code: 'INTERNAL', message: 'failed' } });
+    const wasActive = serverSessionActive;
+    serverSessionActive = false;
+    return wasActive ? respond(200, { authenticated: false }) : respond(401, { error: { code: 'UNAUTHORIZED', message: 'No session' } });
+  }
+  return serverSessionActive
+    ? respond(200, { user: { email: 'alice@gulogulo.test' }, csrfToken })
+    : respond(401, { error: { code: 'UNAUTHORIZED', message: 'No session' } });
+};
+const logoutApi = app.createApiClient({ fetchFn: logoutFetch, documentRef: fakeDocument, config: { apiBase: '/api' } });
+assert.equal(await app.requestLogout(logoutApi), false, 'a network failure must not confirm the logout');
+assert.equal(serverSessionActive, true);
+assert.ok((await logoutApi.request('/session') as { user?: unknown }).user, 'reload after a failed logout restores the session');
+logoutMode = 'server-error';
+assert.equal(await app.requestLogout(logoutApi), false, 'a server error must not confirm the logout');
+assert.equal(serverSessionActive, true);
+logoutMode = 'ok';
+assert.equal(await app.requestLogout(logoutApi), true, 'a successful retry confirms the logout');
+assert.equal(serverSessionActive, false);
+await assert.rejects(() => logoutApi.request('/session'), (error: unknown) => (error as { status?: number }).status === 401);
+assert.equal(await app.requestLogout(logoutApi), true, 'HTTP 401 means that no session exists');
+
 const config = app.buildWebConfig({
   body: { dataset: {
     apiBase: '/api',
@@ -243,6 +278,8 @@ assert.match(html, /src="\.\.\/assets\/gulo-gulo-calendar-mail\.png"/);
 assert.match(html, /width="128"[\s\S]*height="128"/);
 assert.ok(html.indexOf('id="login-form"') < html.indexOf('class="login-art"'), 'the login form must remain first in DOM order');
 assert.match(html, /id="app-shell" hidden/);
+assert.match(html, /id="logout-pending"[\s\S]*?hidden>/);
+assert.match(html, /id="logout-retry"/);
 assert.match(html, /aria-live="polite"/);
 assert.match(html, /type="module"/);
 assert.match(html, /data-view="calendar"/);

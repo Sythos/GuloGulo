@@ -172,12 +172,24 @@ function renderAuthenticationView(documentRef: Document, authenticated: boolean)
   const skipLink = documentRef.querySelector<HTMLAnchorElement>('#skip-link');
   if (loginShell) loginShell.hidden = authenticated;
   if (appShell) appShell.hidden = !authenticated;
+  const logoutPending = documentRef.querySelector<HTMLElement>('#logout-pending');
+  if (logoutPending) logoutPending.hidden = true;
   if (skipLink) {
     skipLink.href = authenticated ? '#main-content' : '#login-form';
     skipLink.textContent = authenticated ? 'Skip to main content' : 'Skip to sign in';
   }
   if (documentRef.body) documentRef.body.dataset.authState = authenticated ? 'signed-in' : 'signed-out';
   return authenticated ? 'signed-in' : 'signed-out';
+}
+
+/** True only when the server confirms the logout (HTTP 2xx) or reports that no session exists (HTTP 401). */
+async function requestLogout(api: Pick<ApiClient, 'request'>): Promise<boolean> {
+  try {
+    await api.request('/session/logout', { method: 'POST', body: {} });
+    return true;
+  } catch (error) {
+    return error instanceof ApiError && error.status === 401;
+  }
 }
 
 function parseRealtimeMetadata(value: unknown): Metadata | undefined {
@@ -472,7 +484,7 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     mailAutoRefreshTimer: undefined,
   };
 
-  function get(selector: '#login-submit' | '#calendar-discovery-button' | '#contacts-discovery-button'): HTMLButtonElement | null;
+  function get(selector: '#login-submit' | '#logout-retry' | '#calendar-discovery-button' | '#contacts-discovery-button'): HTMLButtonElement | null;
   function get(selector: '#login-password' | '#mfa-code' | '#mfa-use-recovery' | '#compose-to' | '#compose-subject'): HTMLInputElement | null;
   function get(selector: '#compose-dialog' | '#preferences-dialog' | '#about-dialog'): HTMLDialogElement | null;
   function get(selector: '#message-date'): HTMLTimeElement | null;
@@ -637,6 +649,22 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
       const target = message ? get('#login-error') : get('#login-email');
       target?.focus?.();
     }
+  }
+
+  // The server did not confirm the logout. Hide private content, keep the CSRF token for the retry,
+  // and do not claim that the session is closed.
+  function showLogoutPending() {
+    state.eventStream?.close();
+    state.eventStream = undefined;
+    stopMailAutoRefresh();
+    const appShell = get('#app-shell');
+    if (appShell) appShell.hidden = true;
+    const loginShell = get('#login-shell');
+    if (loginShell) loginShell.hidden = true;
+    const pending = get('#logout-pending');
+    if (pending) pending.hidden = false;
+    if (documentRef.body) documentRef.body.dataset.authState = 'logout-pending';
+    get('#logout-pending-error')?.focus?.();
   }
 
   function startEventStream() {
@@ -1172,10 +1200,16 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     get('#about-button')?.addEventListener('click', () => get('#about-dialog')?.showModal());
     get('#compose-form')?.addEventListener('submit', (event) => void submitCompose(event));
     get('#preferences-form')?.addEventListener('submit', (event) => void submitPreferences(event));
-    get('#logout-button')?.addEventListener('click', () => void (async () => {
-      try { await api.request('/session/logout', { method: 'POST', body: {} }); } catch { /* logout remains local below */ }
-      showLogin();
-    })());
+    const signOut = () => void (async () => {
+      const retry = get('#logout-retry');
+      if (retry) retry.disabled = true;
+      const confirmed = await requestLogout(api);
+      if (retry) retry.disabled = false;
+      if (confirmed) showLogin();
+      else showLogoutPending();
+    })();
+    get('#logout-button')?.addEventListener('click', signOut);
+    get('#logout-retry')?.addEventListener('click', signOut);
     get('#search-form')?.addEventListener('submit', (event) => {
       event.preventDefault();
       if (event.currentTarget instanceof HTMLFormElement) void loadFolder(state.activeFolder, asString(new FormData(event.currentTarget).get('query')).trim());
@@ -1252,6 +1286,7 @@ export {
   normaliseTimeZone,
   parseRealtimeMetadata,
   readAuthenticatedSession,
+  requestLogout,
   renderAuthenticationView,
   sanitiseMessageHtml,
 };
