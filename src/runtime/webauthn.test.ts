@@ -53,7 +53,7 @@ class SoftwareAuthenticator {
     return Buffer.from(JSON.stringify({ type, challenge, origin: ORIGIN }));
   }
 
-  register(challenge: string) {
+  register(challenge: string, flags = 0x41) {
     const length = Buffer.alloc(2);
     length.writeUInt16BE(this.credentialId.length);
     const attested = Buffer.concat([Buffer.alloc(16), length, this.credentialId, Buffer.alloc(16, 1)]);
@@ -61,7 +61,7 @@ class SoftwareAuthenticator {
       challenge,
       credentialId: this.credentialId.toString('base64url'),
       clientDataJSON: this.clientData('webauthn.create', challenge).toString('base64url'),
-      authenticatorData: createAuthenticatorData({ rpId: RP_ID, flags: 0x41, signCount: 0, attestedCredentialData: attested }),
+      authenticatorData: createAuthenticatorData({ rpId: RP_ID, flags, signCount: 0, attestedCredentialData: attested }),
       credentialPublicKey: this.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
       transports: ['internal'],
       label: 'test key',
@@ -87,11 +87,11 @@ function environment(storePath: string): Record<string, string> {
   return { GULOGULO_WEBAUTHN_ORIGINS: ORIGIN, GULOGULO_WEBAUTHN_STORE_PATH: storePath };
 }
 
-function productionRuntime(storePath: string, webauthn: 'required' | 'optional' | 'disabled' = 'required', extra: Record<string, string> = {}) {
+function productionRuntime(storePath: string, webauthn: 'required' | 'optional' | 'disabled' = 'required', extra: Record<string, string> = {}, recoveryCodes = false) {
   return createProductionRuntimeServer({
     config: {
       host: '127.0.0.1', port: 0, serviceName: 'gulogulo-test', environment: 'test', shutdownTimeoutMs: 1_000,
-      webAuth: { totp: 'disabled', webauthn, recoveryCodes: false },
+      webAuth: { totp: 'disabled', webauthn, recoveryCodes },
     },
     environment: { ...environment(storePath), ...extra },
     logger: createLogger({ output: new PassThrough(), errorOutput: new PassThrough() }),
@@ -354,6 +354,77 @@ test('optional policy: password-only sign-in stays possible until a key exists, 
     // Disabled: never used.
     assert.equal(resolveProductionWebAuthn({ config: { webAuth: { webauthn: 'disabled' } }, environment: environment(store.path) }), undefined);
   } finally {
+    store.cleanup();
+  }
+});
+
+test('required user verification is sent in the registration options and enforced', async () => {
+  const store = temporaryStore();
+  const relaxedStore = temporaryStore();
+  const authenticator = new SoftwareAuthenticator();
+  try {
+    const strict = productionRuntime(store.path, 'required', { GULOGULO_WEBAUTHN_REQUIRE_UV: 'true' });
+    await startServer(strict);
+    try {
+      const first = await login(strict);
+      const ceremony = await options(strict, first.body.mfaToken);
+      assert.deepEqual(object(object(ceremony.body.webauthn).options).authenticatorSelection, { userVerification: 'required' });
+      // A key that does not verify the user is refused.
+      const refused = await complete(strict, first.body.mfaToken, authenticator.register(challengeOf(ceremony, 'registration'), 0x41));
+      assert.equal(refused.statusCode, 401);
+      assert.equal(refused.headers['set-cookie'], undefined);
+      // The same login can try again with user verification (flags: presence, verification, attested data).
+      const retry = await options(strict, first.body.mfaToken);
+      const accepted = await complete(strict, first.body.mfaToken, authenticator.register(challengeOf(retry, 'registration'), 0x45));
+      assert.equal(accepted.statusCode, 200);
+      assert.equal(accepted.body.authenticated, true);
+    } finally {
+      await stopServer(strict);
+    }
+
+    const relaxed = productionRuntime(relaxedStore.path, 'required');
+    await startServer(relaxed);
+    try {
+      const first = await login(relaxed);
+      const ceremony = await options(relaxed, first.body.mfaToken);
+      assert.deepEqual(object(object(ceremony.body.webauthn).options).authenticatorSelection, { userVerification: 'preferred' });
+    } finally {
+      await stopServer(relaxed);
+    }
+  } finally {
+    store.cleanup();
+    relaxedStore.cleanup();
+  }
+});
+
+test('a recovery code replaces a lost key once, and only for a key that is already enrolled', async () => {
+  const store = temporaryStore();
+  const authenticator = new SoftwareAuthenticator();
+  const runtime = productionRuntime(store.path, 'required', {}, true);
+  await startServer(runtime);
+  try {
+    const registered = await register(runtime, authenticator);
+    assert.equal(registered.statusCode, 200);
+    assert.ok(Array.isArray(registered.body.recoveryCodes));
+    const codes = (registered.body.recoveryCodes as unknown[]).map(text);
+    assert.ok(codes.length > 0);
+
+    const first = await login(runtime);
+    assert.equal(first.body.recoveryAvailable, true);
+    assert.deepEqual(first.body.factors, [{ type: 'webauthn', required: true, enrolled: true, satisfied: false }]);
+    const wrong = await send(runtime, 'POST', '/api/session/mfa/verify', { mfaToken: first.body.mfaToken, method: 'recovery', code: 'not-a-recovery-code' });
+    assert.equal(wrong.statusCode, 401);
+    const done = await send(runtime, 'POST', '/api/session/mfa/verify', { mfaToken: first.body.mfaToken, method: 'recovery', code: codes[0] });
+    assert.equal(done.statusCode, 200);
+    assert.equal(done.body.authenticated, true);
+    assert.ok(done.headers['set-cookie']);
+
+    const second = await login(runtime);
+    const reused = await send(runtime, 'POST', '/api/session/mfa/verify', { mfaToken: second.body.mfaToken, method: 'recovery', code: codes[0] });
+    assert.equal(reused.statusCode, 401);
+    assert.equal(reused.headers['set-cookie'], undefined);
+  } finally {
+    await stopServer(runtime);
     store.cleanup();
   }
 });

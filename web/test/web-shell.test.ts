@@ -27,6 +27,7 @@ type AppModule = {
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
   readonly readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => 'available' | 'unavailable' | 'invalid';
+  readonly readRecoveryOptions: (challenge: unknown) => { totpOutstanding: boolean; recoverable: boolean; recoveryOnly: boolean };
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
   readonly createEventStream: (options: Record<string, unknown>) => { close: () => void };
 };
@@ -209,6 +210,16 @@ assert.equal(app.readDiscoveryService({ services: [] }, 'caldav'), 'unavailable'
 for (const invalidPayload of [null, [], 'text', 7, {}, { services: 'caldav' }, { available: true }, { status: 'ready' }, { services: [null] }, { services: [{ name: 'caldav' }] }]) {
   assert.equal(app.readDiscoveryService(invalidPayload, 'caldav'), 'invalid');
 }
+
+const key = (enrolled: boolean, satisfied = false) => ({ type: 'webauthn', required: true, enrolled, satisfied });
+const authenticator = (enrolled: boolean, satisfied = false) => ({ type: 'totp', required: true, enrolled, satisfied });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(false)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true), key(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true, true), key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: false, factors: [key(true)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions(null), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
 
 const defaultHtml = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 assert.match(defaultHtml, /data-caldav-discovery-path="\/discovery"/);

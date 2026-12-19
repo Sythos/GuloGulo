@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path';
 
 import { createWebAuthnManager } from '../core/auth/index.ts';
-import type { WebAuthnCredential, WebAuthnRequest, WebAuthnVerifierPayload } from '../core/auth/webauthn.ts';
+import type { WebAuthnCredential, WebAuthnVerifierPayload } from '../core/auth/webauthn.ts';
 import type { Logger } from './logger.js';
 import { mfaPolicyFromConfig } from './mfa.ts';
 import type { MfaWebAuthnManager } from './mfa.ts';
@@ -138,7 +138,7 @@ export function createProductionWebAuthnManager({ origins, rpId, storePath, requ
     completeRegistration(input) {
       const key = input.credentialPublicKey;
       const decoded = typeof key === 'string' && /^[A-Za-z0-9_-]{1,4096}$/u.test(key) ? Buffer.from(key, 'base64url') : undefined;
-      const result = manager.completeRegistration({ ...input, credentialPublicKey: decoded } as WebAuthnRequest);
+      const result = manager.completeRegistration({ ...input, credentialPublicKey: decoded });
       if (result.registered !== true) return result;
       try {
         store.flush();
@@ -150,7 +150,7 @@ export function createProductionWebAuthnManager({ origins, rpId, storePath, requ
       return result;
     },
     completeAssertion(input) {
-      const result = manager.completeAssertion(input as WebAuthnRequest);
+      const result = manager.completeAssertion(input);
       if (result.verified !== true) return result;
       try {
         store.flush();
@@ -160,7 +160,7 @@ export function createProductionWebAuthnManager({ origins, rpId, storePath, requ
       return result;
     },
     revokeCredential(input) {
-      const result = manager.revokeCredential(input as WebAuthnRequest);
+      const result = manager.revokeCredential(input);
       store.flush();
       return result;
     },
@@ -195,7 +195,7 @@ export function resolveProductionWebAuthn({ config, environment = process.env, l
   }
   let firstHost: string;
   try {
-    firstHost = new URL(origins[0] as string).hostname;
+    firstHost = new URL(origins[0]).hostname;
   } catch {
     throw new WebAuthnConfigurationError('GULOGULO_WEBAUTHN_ORIGINS must contain HTTPS origins such as https://mail.example.test.');
   }

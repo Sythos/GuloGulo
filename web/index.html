@@ -93,7 +93,7 @@ Author: Sythos (https://www.sythos.net)
 
           <form class="login-form" id="mfa-form" novalidate hidden>
             <div class="login-error" id="mfa-error" role="alert" aria-live="assertive" tabindex="-1" hidden></div>
-            <p id="mfa-intro">Enter the code from your authenticator app to finish signing in.</p>
+            <p id="mfa-intro">Complete the second step to finish signing in.</p>
             <div id="mfa-enroll" hidden>
               <p>Add this key to your authenticator app, then enter the code it shows.</p>
               <p><code id="mfa-secret"></code></p>
@@ -106,7 +106,7 @@ Author: Sythos (https://www.sythos.net)
             </div>
 
             <div id="mfa-totp">
-              <label for="mfa-code">Code</label>
+              <label for="mfa-code" id="mfa-code-label">Code</label>
               <input
                 id="mfa-code"
                 name="code"

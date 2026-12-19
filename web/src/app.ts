@@ -126,6 +126,19 @@ const DISCOVERY_SERVICES = Object.freeze({
 type DiscoveryState = 'available' | 'unavailable' | 'invalid';
 
 /**
+ * Decides how the second-factor form offers recovery codes. A recovery code can
+ * stand in for any enrolled factor that is still outstanding. `recoveryOnly`
+ * means no TOTP factor is outstanding, so the code entry exists only for it.
+ */
+function readRecoveryOptions(challenge: unknown) {
+  const view = record(challenge);
+  const factors = records(view.factors).filter((factor) => !factor.satisfied);
+  const totpOutstanding = factors.some((factor) => factor.type === 'totp');
+  const recoverable = view.recoveryAvailable === true && factors.some((factor) => factor.enrolled === true);
+  return { totpOutstanding, recoverable, recoveryOnly: recoverable && !totpOutstanding };
+}
+
+/**
  * Reads one service from the `/api/discovery` response. The server lists only
  * enabled services, so a missing entry means unavailable. A payload without a
  * `services` array is invalid and never counts as successful discovery.
@@ -565,18 +578,24 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     setMfaError('');
     setLoginBusy(false);
     showLoginStep('mfa');
+    const { recoverable, recoveryOnly } = readRecoveryOptions(challenge);
     const recoveryRow = get('#mfa-recovery-row');
-    if (recoveryRow) recoveryRow.hidden = challenge.recoveryAvailable !== true || !totp?.enrolled;
+    if (recoveryRow) recoveryRow.hidden = !recoverable || recoveryOnly;
+    // Not disabled: a disabled checkbox is left out of the form data, and the request would then send "totp".
     const useRecovery = get('#mfa-use-recovery');
-    if (useRecovery) useRecovery.checked = false;
+    if (useRecovery) useRecovery.checked = recoveryOnly;
+    setText('#mfa-code-label', recoveryOnly ? 'Recovery code' : 'Code');
     const code = get('#mfa-code');
-    if (code) code.value = '';
+    if (code) {
+      code.value = '';
+      code.inputMode = recoveryOnly ? 'text' : 'numeric';
+    }
     const enroll = get('#mfa-enroll');
     if (enroll) enroll.hidden = true;
     const passkeyRow = get('#mfa-passkey');
     if (passkeyRow) passkeyRow.hidden = !passkey;
     const totpRow = get('#mfa-totp');
-    if (totpRow) totpRow.hidden = !totp;
+    if (totpRow) totpRow.hidden = !totp && !recoverable;
     if (passkey) {
       setText('#mfa-passkey-text', passkey.enrolled ? 'Use your security key or passkey to continue.' : 'Register a security key or passkey to continue.');
     }
@@ -692,7 +711,7 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
             pubKeyCredParams: (Array.isArray(options.pubKeyCredParams) ? options.pubKeyCredParams : []).map((alg: unknown) => ({ type: 'public-key' as const, alg: Number(alg) })),
             timeout: Number(options.timeout) || 300_000,
             attestation: 'none',
-            authenticatorSelection: { userVerification: 'preferred' },
+            authenticatorSelection: { userVerification: record(options.authenticatorSelection).userVerification === 'required' ? 'required' : 'preferred' },
           },
         }) as PublicKeyCredential | null;
         if (!created) throw new DOMException('No credential was created.', 'NotAllowedError');
@@ -1385,6 +1404,7 @@ export {
   parseRealtimeMetadata,
   readAuthenticatedSession,
   readDiscoveryService,
+  readRecoveryOptions,
   renderAuthenticationView,
   sanitiseMessageHtml,
 };
