@@ -91,6 +91,16 @@
         "allowDnsChanges": { "type": "boolean", "const": false, "default": false }
       }
     },
+    "tenant": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+        "domain": { "type": "string", "maxLength": 253 },
+        "publicOrigin": { "type": "string", "pattern": "^https://" },
+        "mailHost": { "type": "string", "maxLength": 253 }
+      }
+    },
     "mail": {
       "type": "object",
       "additionalProperties": false,
