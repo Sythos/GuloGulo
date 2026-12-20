@@ -237,6 +237,14 @@ asserts CSRF headers and credentialed same-origin requests, and verifies the
 HTML/CSS accessibility and CSP markers. A future visual browser job can add a
 real Chromium pass without changing the contracts described here.
 
+The request contract test is in `src/runtime/wiring.test.ts`. The `test:server`
+script, and so `npm test`, runs it. The test starts the production server from
+`createProductionRuntimeServer` over real HTTP. It sends the requests that the
+compiled browser code builds from `web/index.html`: inbox, folder, search,
+calendar, contacts, discovery, idle status, and the `/api/events` stream. A route
+that exists on one side only makes this test fail with HTTP 404. The static and
+mock tests stay as additional checks.
+
 For a quick local check:
 
 ```text
