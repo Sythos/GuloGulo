@@ -32,8 +32,10 @@ export interface DurableFactorStoreOptions<T extends { factorId: string }> {
   readonly file: string;
   readonly codec: FactorCodec<T>;
   readonly lockTimeoutMs?: number;
-  readonly lockStaleMs?: number;
 }
+
+interface LockDatabase { exec(sql: string): void; close(): void }
+interface SqliteModule { DatabaseSync: new (path: string, options?: { timeout?: number }) => LockDatabase }
 
 export class FactorStoreError extends Error {
   readonly code: 'FACTOR_STORE_UNAVAILABLE' | 'FACTOR_STORE_INVALID';
@@ -48,10 +50,17 @@ export class FactorStoreError extends Error {
 const STATE_VERSION = 1;
 const FILE_MODE = 0o600;
 const DEFAULT_LOCK_TIMEOUT_MS = 5000;
-const DEFAULT_LOCK_STALE_MS = 15000;
 
-function sleep(milliseconds: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+/**
+ * The lock is a SQLite write lock on the `.lock` file. The kernel holds it for
+ * the owner: a paused owner keeps it, and the kernel frees it when the owner
+ * exits. The runtime never removes the lock file. The module loads at run time
+ * so the in-memory mode starts without it.
+ */
+function loadSqlite(): SqliteModule {
+  const sqlite = process.getBuiltinModule?.('node:sqlite') as SqliteModule | undefined;
+  if (sqlite === undefined || typeof sqlite.DatabaseSync !== 'function') throw new FactorStoreError('FACTOR_STORE_UNAVAILABLE');
+  return sqlite;
 }
 
 function fileSignature(file: string): string | null {
@@ -74,16 +83,23 @@ export function createDurableFactorStore<T extends { factorId: string }>({
   file,
   codec,
   lockTimeoutMs = DEFAULT_LOCK_TIMEOUT_MS,
-  lockStaleMs = DEFAULT_LOCK_STALE_MS,
 }: DurableFactorStoreOptions<T>): FactorStore<T> {
   if (typeof file !== 'string' || !isAbsolute(file)) throw new FactorStoreError('FACTOR_STORE_INVALID');
   const lockFile = `${file}.lock`;
+  const sqlite = loadSqlite();
   let cache = new Map<string, T>();
+  // `undefined` forces a reload from disk on the next read.
   let signature: string | null | undefined;
   let depth = 0;
 
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    // Create the lock file with a private mode. Never reopen an existing lock file with `node:fs`.
+    try {
+      closeSync(openSync(lockFile, 'wx', FILE_MODE));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
   } catch {
     throw new FactorStoreError('FACTOR_STORE_UNAVAILABLE');
   }
@@ -130,37 +146,38 @@ export function createDurableFactorStore<T extends { factorId: string }>({
       signature = fileSignature(file);
     } catch {
       try { unlinkSync(temporary); } catch { /* The temporary file may not exist. */ }
+      // The cache holds a change that is not on disk. Reload before the next use.
+      signature = undefined;
       throw new FactorStoreError('FACTOR_STORE_UNAVAILABLE');
     }
   }
 
-  function acquire(): void {
-    const deadline = Date.now() + lockTimeoutMs;
-    for (;;) {
-      try {
-        closeSync(openSync(lockFile, 'wx', FILE_MODE));
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw new FactorStoreError('FACTOR_STORE_UNAVAILABLE');
-      }
-      try {
-        if (Date.now() - statSync(lockFile).mtimeMs > lockStaleMs) unlinkSync(lockFile);
-      } catch { /* Another process released or replaced the lock. */ }
-      if (Date.now() >= deadline) throw new FactorStoreError('FACTOR_STORE_UNAVAILABLE');
-      sleep(10);
+  function acquire(): LockDatabase {
+    let database: LockDatabase | undefined;
+    try {
+      database = new sqlite.DatabaseSync(lockFile, { timeout: lockTimeoutMs });
+      database.exec('BEGIN IMMEDIATE');
+      return database;
+    } catch {
+      try { database?.close(); } catch { /* The database is already closed. */ }
+      throw new FactorStoreError('FACTOR_STORE_UNAVAILABLE');
     }
   }
 
   function withLock<R>(operation: () => R): R {
     if (depth > 0) return operation();
-    acquire();
+    const lock = acquire();
     depth += 1;
     try {
       refresh();
       return operation();
+    } catch (error) {
+      // A failed operation can leave a changed record in the cache. Reload from disk.
+      signature = undefined;
+      throw error;
     } finally {
       depth -= 1;
-      try { unlinkSync(lockFile); } catch { /* The lock is already gone. */ }
+      try { lock.close(); } catch { /* Closing ends the transaction and frees the lock. */ }
     }
   }
 

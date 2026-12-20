@@ -3,7 +3,8 @@
 // Author: Sythos (https://www.sythos.net)
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { request, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
-import { generateTotpCode } from '../core/auth/index.ts';
+import { FactorStoreError, createDurableFactorStore, createRecoveryCodeManager, generateTotpCode, recoveryFactorCodec } from '../core/auth/index.ts';
 import { createLogger } from './logger.js';
 import { MfaUnavailableError, createDurableMfaGate, createInMemoryRecoveryManager, createInMemoryTotpManager, createMfaGate, parseMfaProtectionKey, type MfaLoginInput, type MfaPolicy, type MfaWebAuthnManager } from './mfa.ts';
 import { createRuntimeServer, startServer, stopServer } from './server.ts';
@@ -451,6 +452,97 @@ test('durable MFA gate keeps factors inside their tenant and user scope', () => 
     const other = durableGate(directory, () => nowMs + 60_000);
     const token = challengeToken(other.begin(durableLogin('alice@other.example')));
     assert.equal(other.verifyTotp(token, generateTotpCode(secret, Math.floor((nowMs + 60_000) / 1000 / 30))).status, 'not_allowed');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function faultyRecoveryStore(file: string) {
+  const fault = { active: false };
+  const store = createDurableFactorStore({
+    file,
+    codec: {
+      encode(record) {
+        if (fault.active) throw new Error('synthetic write fault');
+        return recoveryFactorCodec.encode(record);
+      },
+      decode: recoveryFactorCodec.decode,
+    },
+  });
+  return { fault, store };
+}
+
+test('durable store drops a recovery code change that failed to persist', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const { fault, store } = faultyRecoveryStore(join(directory, 'recovery-factors.json'));
+    const manager = createRecoveryCodeManager({ clock: () => START, factors: store });
+    const enrollment = manager.enroll({ tenantId: 'acme.example', userId: 'alice' });
+    const code = enrollment.codes[0];
+    assert.ok(code !== undefined);
+    const request = { factorId: enrollment.factor.factorId, tenantId: 'acme.example', userId: 'alice', code };
+
+    fault.active = true;
+    assert.throws(() => manager.consume(request), FactorStoreError);
+    fault.active = false;
+    // The failed use must not stay in the cache: the code works once, and only once.
+    assert.equal(manager.consume(request).recovered, true);
+    assert.equal(manager.consume(request).recovered, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable store drops an enrollment that failed to persist', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const { fault, store } = faultyRecoveryStore(join(directory, 'recovery-factors.json'));
+    const manager = createRecoveryCodeManager({ clock: () => START, factors: store });
+    fault.active = true;
+    assert.throws(() => manager.enroll({ tenantId: 'acme.example', userId: 'alice' }), FactorStoreError);
+    fault.active = false;
+    assert.deepEqual(manager.listFactorMetadata({ tenantId: 'acme.example', userId: 'alice' }), []);
+    const other = createDurableFactorStore({ file: join(directory, 'recovery-factors.json'), codec: recoveryFactorCodec });
+    assert.deepEqual([...other.values()], []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable store lock is not taken from a live owner because of its age', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const file = join(directory, 'recovery-factors.json');
+    const first = createDurableFactorStore({ file, codec: recoveryFactorCodec });
+    const second = createDurableFactorStore({ file, codec: recoveryFactorCodec, lockTimeoutMs: 100 });
+    const record = (factorId: string) => ({ factorId, tenantId: 'acme.example', userId: 'alice', createdAt: START, revokedAt: undefined, usedAt: undefined, codes: new Map() });
+
+    first.withLock?.(() => {
+      const old = new Date(START - 3_600_000);
+      utimesSync(`${file}.lock`, old, old);
+      assert.throws(() => second.set('recovery_second', record('recovery_second')), (error: unknown) => error instanceof FactorStoreError && error.code === 'FACTOR_STORE_UNAVAILABLE');
+      first.set('recovery_first', record('recovery_first'));
+    });
+    // After the owner releases the lock, the other store writes and both records are on disk.
+    second.set('recovery_second', record('recovery_second'));
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { factors: { factorId: string }[] };
+    assert.deepEqual(saved.factors.map((factor) => factor.factorId).sort(), ['recovery_first', 'recovery_second']);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable store lock is freed when its owner process is killed', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const file = join(directory, 'recovery-factors.json');
+    const store = createDurableFactorStore({ file, codec: recoveryFactorCodec, lockTimeoutMs: 2000 });
+    const script = "const { DatabaseSync } = require('node:sqlite'); const database = new DatabaseSync(process.argv[1]); database.exec('BEGIN IMMEDIATE'); process.kill(process.pid, 'SIGKILL');";
+    const child = spawnSync(process.execPath, ['-e', script, `${file}.lock`]);
+    assert.equal(child.signal, 'SIGKILL');
+    // The lock file still exists, but the kernel freed the lock.
+    store.set('recovery_after_kill', { factorId: 'recovery_after_kill', tenantId: 'acme.example', userId: 'alice', createdAt: START, revokedAt: undefined, usedAt: undefined, codes: new Map() });
+    assert.equal(store.has('recovery_after_kill'), true);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
