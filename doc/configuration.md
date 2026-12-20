@@ -87,10 +87,13 @@ configuration. Set the `tenant` section, or the matching variables:
 
 | Setting | Variable | Meaning |
 |---|---|---|
-| `tenant.id` | `GULOGULO_TENANT_ID` | Tenant identifier. Required. |
+| `tenant.id` | `GULOGULO_TENANT_ID` | Tenant identifier. Required. It must be the same as `tenant.domain` in lowercase. |
 | `tenant.domain` | `GULOGULO_TENANT_DOMAIN` | Public tenant domain. Required. |
 | `tenant.publicOrigin` | `GULOGULO_TENANT_PUBLIC_ORIGIN` | HTTPS origin of the web and DAV service. Default: `https://<domain>`. The host must match the domain. |
 | `tenant.mailHost` | `GULOGULO_TENANT_MAIL_HOST` | Host name of the IMAP, SMTP and POP3S services. Default: the domain. |
+
+Sign-in uses the email domain in lowercase as the tenant identifier. With a
+different `tenant.id`, no user can read `/api/discovery`.
 
 The service ports and TLS modes come from the `mail` section
 (`imapsPort`, `smtpSubmissionPort`, `smtpSubmissionTls`, `pop3sEnabled`).
@@ -107,6 +110,8 @@ Startup behavior:
   `.well-known` paths return 404.
 - If only one of `tenant.id` and `tenant.domain` exists, startup fails with a
   configuration error.
+- If `tenant.id` is not the same as `tenant.domain` in lowercase, startup fails
+  with a configuration error.
 - If an endpoint is not valid, startup fails with a configuration error. Private
   or reserved hosts, an origin host that differs from the domain, and plaintext
   TLS settings are not valid.
