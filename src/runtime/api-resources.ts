@@ -83,10 +83,9 @@ export function createProductionApiResources({
     async mail(_scope, context) {
       const folderKey = context.mailQuery?.folder ?? 'inbox';
       const search = (context.mailQuery?.search ?? '').toLowerCase();
-      const mailFolder = FOLDER_MAILBOXES[folderKey];
-      if (mailFolder === undefined) throw resourceError('unknown mail folder', 'MAIL_FOLDER_UNKNOWN');
       // `starred` is the INBOX filtered by the \Flagged flag; search matches the newest page only.
-      const mailbox = folderKey === 'starred' ? FOLDER_MAILBOXES.inbox : mailFolder;
+      const mailbox = FOLDER_MAILBOXES[folderKey === 'starred' ? 'inbox' : folderKey];
+      if (mailbox === undefined) throw resourceError('unknown mail folder', 'MAIL_FOLDER_UNKNOWN');
       const idPrefix = folderKey === 'inbox' || folderKey === 'starred' ? '' : `${folderKey}:`;
       if (createImapClient === undefined) throw resourceError('mail backend is not configured', 'MAIL_BACKEND_UNAVAILABLE');
       const credentials = context.mailCredentials;

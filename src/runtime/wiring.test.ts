@@ -41,7 +41,7 @@ function summary(uid: number, subject: string, flags: string[] = []): ImapMessag
 }
 
 const MAILBOXES: Record<string, ImapMessageSummary[]> = {
-  'alice@acme.example': [summary(1, 'alice-secret-subject'), summary(2, 'alice newest', ['\\Seen'])],
+  'alice@acme.example': [summary(1, 'alice-secret-subject', ['\\Flagged']), summary(2, 'alice newest', ['\\Seen'])],
   'bob@acme.example': [summary(1, 'bob-secret-subject')],
   'eve@other.example': [summary(1, 'eve-secret-subject')],
 };
@@ -350,6 +350,7 @@ interface BrowserApi { request: (path: string, options?: Record<string, unknown>
 interface BrowserApp {
   buildWebConfig: (documentRef: unknown) => Record<string, string>;
   createApiClient: (options: Record<string, unknown>) => BrowserApi;
+  readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => string;
 }
 
 async function loadBrowserApp(): Promise<BrowserApp> {
@@ -388,6 +389,9 @@ test('browser requests for the inbox, folders, search, calendar, contacts and di
     assert.deepEqual(subjects(await api.request('/mail/folders/inbox')), ['alice newest', 'alice-secret-subject']);
     assert.deepEqual(subjects(await api.request('/mail/folders/sent')), ['alice sent subject']);
     assert.ok(FakeImapClient.selected.includes('Sent'));
+    // Starred is the inbox filtered by the \Flagged flag, not a separate mailbox.
+    assert.deepEqual(subjects(await api.request('/mail/folders/starred')), ['alice-secret-subject']);
+    assert.equal(FakeImapClient.selected.at(-1), 'INBOX');
     assert.deepEqual(subjects(await api.request(`/mail/search?q=${encodeURIComponent('SECRET')}`)), ['alice-secret-subject']);
     assert.deepEqual(subjects(await api.request(`/mail/search?q=${encodeURIComponent('no such text')}`)), []);
 
@@ -396,11 +400,9 @@ test('browser requests for the inbox, folders, search, calendar, contacts and di
     const contacts = await api.request(config.contactsPath);
     assert.deepEqual(jsonArray(contacts.contacts).map((contact) => jsonObject(contact).displayName), ['alice-secret-contact']);
 
-    // Discovery checks answer with a readiness flag that the browser understands.
-    for (const path of [config.caldavDiscoveryPath, config.carddavDiscoveryPath]) {
-      const discovery = await api.request(path);
-      assert.equal(discovery.available, true, path);
-      assert.equal(jsonArray(discovery.services).length, 1, path);
+    // The browser finds each DAV service in the `services` list of the discovery response.
+    for (const [path, service] of [[config.caldavDiscoveryPath, 'caldav'], [config.carddavDiscoveryPath, 'carddav']] as const) {
+      assert.equal(app.readDiscoveryService(await api.request(path), service), 'available', service);
     }
   });
 });
