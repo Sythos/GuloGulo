@@ -93,32 +93,39 @@ Author: Sythos (https://www.sythos.net)
 
           <form class="login-form" id="mfa-form" novalidate hidden>
             <div class="login-error" id="mfa-error" role="alert" aria-live="assertive" tabindex="-1" hidden></div>
-            <p id="mfa-intro">Enter the code from your authenticator app to finish signing in.</p>
+            <p id="mfa-intro">Complete the second step to finish signing in.</p>
             <div id="mfa-enroll" hidden>
               <p>Add this key to your authenticator app, then enter the code it shows.</p>
               <p><code id="mfa-secret"></code></p>
               <p><a id="mfa-otpauth" href="#">Open in authenticator app</a></p>
             </div>
 
-            <label for="mfa-code">Code</label>
-            <input
-              id="mfa-code"
-              name="code"
-              type="text"
-              inputmode="numeric"
-              autocomplete="one-time-code"
-              autocapitalize="characters"
-              spellcheck="false"
-              maxlength="32"
-              required
-            >
+            <div id="mfa-passkey" hidden>
+              <p id="mfa-passkey-text">Use your security key or passkey to continue.</p>
+              <button class="button button-primary" id="mfa-passkey-button" type="button">Use security key</button>
+            </div>
 
-            <label class="checkbox-row" id="mfa-recovery-row" for="mfa-use-recovery" hidden>
-              <input id="mfa-use-recovery" name="useRecovery" type="checkbox">
-              <span>Use a recovery code instead</span>
-            </label>
+            <div id="mfa-totp">
+              <label for="mfa-code" id="mfa-code-label">Code</label>
+              <input
+                id="mfa-code"
+                name="code"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                autocapitalize="characters"
+                spellcheck="false"
+                maxlength="32"
+                required
+              >
 
-            <button class="button button-primary login-submit" id="mfa-submit" type="submit">Verify</button>
+              <label class="checkbox-row" id="mfa-recovery-row" for="mfa-use-recovery" hidden>
+                <input id="mfa-use-recovery" name="useRecovery" type="checkbox">
+                <span>Use a recovery code instead</span>
+              </label>
+
+              <button class="button button-primary login-submit" id="mfa-submit" type="submit">Verify</button>
+            </div>
             <button class="button" id="mfa-cancel" type="button">Back to sign in</button>
           </form>
 

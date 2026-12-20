@@ -28,8 +28,10 @@ type AppModule = {
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
   readonly readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => 'available' | 'unavailable' | 'invalid';
+  readonly readRecoveryOptions: (challenge: unknown) => { totpOutstanding: boolean; recoverable: boolean; recoveryOnly: boolean };
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
   readonly createEventStream: (options: Record<string, unknown>) => { close: () => void };
+  readonly createWebApplication: (documentRef: unknown, windowRef: unknown, injected: Record<string, unknown>) => { start: () => Promise<unknown> };
 };
 
 const webDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -297,6 +299,16 @@ for (const invalidPayload of [null, [], 'text', 7, {}, { services: 'caldav' }, {
   assert.equal(app.readDiscoveryService(invalidPayload, 'caldav'), 'invalid');
 }
 
+const key = (enrolled: boolean, satisfied = false) => ({ type: 'webauthn', required: true, enrolled, satisfied });
+const authenticator = (enrolled: boolean, satisfied = false) => ({ type: 'totp', required: true, enrolled, satisfied });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(false)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true), key(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true, true), key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: false, factors: [key(true)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions(null), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+
 const defaultHtml = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 assert.match(defaultHtml, /data-caldav-discovery-path="\/discovery"/);
 assert.match(defaultHtml, /data-carddav-discovery-path="\/discovery"/);
@@ -317,6 +329,62 @@ const discoveryApi = app.createApiClient({
 });
 await assert.rejects(() => discoveryApi.request(config.caldavDiscoveryPath), { status: 503 });
 assert.deepEqual(discoveryCalls, ['/api/discovery']);
+
+// DOM test: click both discovery controls and check the states and the manual configuration help.
+class FakeButton {
+  disabled = false;
+  dataset: Record<string, string> = {};
+  textContent = '';
+  readonly listeners = new Map<string, () => void>();
+  addEventListener(name: string, listener: () => void): void { this.listeners.set(name, listener); }
+  click(): void { this.listeners.get('click')?.(); }
+}
+(globalThis as Record<string, unknown>).HTMLButtonElement = FakeButton;
+
+type DiscoveryScenario = { readonly label: string; readonly respond: (service: 'caldav' | 'carddav') => Promise<unknown>; readonly state: string; readonly text: RegExp };
+const discoveryScenarios: readonly DiscoveryScenario[] = [
+  { label: 'supported', respond: async (service) => ({ domain: 'gulogulo.test', services: [{ name: service, host: 'dav.gulogulo.test', port: 443 }] }), state: 'ready', text: /discovery is available\./ },
+  { label: 'missing service', respond: async () => ({ services: [{ name: 'imap', host: 'mail.gulogulo.test', port: 993 }] }), state: 'error', text: /the server does not offer/ },
+  { label: 'invalid response', respond: async () => ({ available: true }), state: 'error', text: /invalid response/ },
+  { label: 'unavailable backend', respond: async () => { throw Object.assign(new Error('unavailable'), { status: 503 }); }, state: 'error', text: /unavailable right now/ },
+];
+for (const view of ['calendar', 'contacts'] as const) {
+  const service = view === 'calendar' ? 'caldav' : 'carddav';
+  for (const scenario of discoveryScenarios) {
+    const label = `${view} ${scenario.label}`;
+    const elements: Record<string, FakeButton> = {};
+    for (const id of ['discovery-status', 'manual-status', 'discovery-button']) elements[`#${view}-${id}`] = new FakeButton();
+    const manual = elements[`#${view}-manual-status`];
+    manual.dataset.configState = 'not-connected';
+    manual.textContent = 'Manual configuration fallback is not connected in this browser shell.';
+    const requested: string[] = [];
+    const domApplication = app.createWebApplication(
+      { body: { dataset: {} }, querySelector: (selector: string) => elements[selector] ?? null, querySelectorAll: () => [] },
+      { fetch: async () => { throw new TypeError('offline'); }, Intl },
+      {
+        api: {
+          request: async (path: string) => {
+            requested.push(path);
+            if (path !== '/discovery') throw Object.assign(new Error('no session'), { status: 401 });
+            return scenario.respond(service);
+          },
+        },
+      },
+    );
+    await domApplication.start();
+    const button = elements[`#${view}-discovery-button`];
+    button.click();
+    assert.equal(button.disabled, true, `${label}: the control is disabled during the check`);
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(requested.filter((path) => path !== '/session'), ['/discovery'], `${label}: one request to the server discovery path`);
+    assert.equal(button.disabled, false, `${label}: the control is enabled again`);
+    const status = elements[`#${view}-discovery-status`];
+    assert.equal(status.dataset.state, scenario.state, `${label}: status state`);
+    assert.match(status.textContent, scenario.text, `${label}: status text`);
+    assert.equal(manual.dataset.configState, 'manual-fallback', `${label}: manual configuration help is shown`);
+    assert.match(manual.textContent, /Manual configuration remains/, `${label}: manual configuration help text`);
+  }
+}
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
