@@ -414,7 +414,7 @@ export function createInMemoryRecoveryManager({ clock }: { clock: () => number }
  * builds it in `webauthn.ts`); a `required` WebAuthn policy without one fails
  * closed at login.
  */
-export function createDefaultMfaGate({ config, clock, webauthn }: { config: unknown; clock?: () => Date; webauthn?: MfaWebAuthnManager }): MfaGate {
+export function createDefaultMfaGate({ config, clock, webauthn, recovery }: { config: unknown; clock?: () => Date; webauthn?: MfaWebAuthnManager; recovery?: MfaRecoveryManager }): MfaGate {
   const policy = mfaPolicyFromConfig(config);
   const clockFn = clock ?? (() => new Date());
   const totpClock = () => clockFn().getTime();
@@ -424,7 +424,7 @@ export function createDefaultMfaGate({ config, clock, webauthn }: { config: unkn
     ...(policy.totp === 'disabled' ? {} : {
       totp: createInMemoryTotpManager({ clock: totpClock, key: randomBytes(32) }),
     }),
-    ...(policy.recoveryCodes ? { recovery: createInMemoryRecoveryManager({ clock: totpClock }) } : {}),
+    ...(policy.recoveryCodes ? { recovery: recovery ?? createInMemoryRecoveryManager({ clock: totpClock }) } : {}),
     ...(webauthn === undefined || policy.webauthn === 'disabled' ? {} : { webauthn }),
   });
 }
