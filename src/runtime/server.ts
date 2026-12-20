@@ -1832,7 +1832,7 @@ export function createRuntimeServer({
         const password = runtime.webSecurity.mailCredentials.get(session.sessionId);
         imapIdleAvailable = mailAddress === undefined || password === null
           ? false
-          : await probeImapIdleAvailability({ createImapClient: mailClients.createImapClient, mailAddress, password, logger: scopedLogger });
+          : await probeImapIdleAvailability({ createImapClient: mailRouteClients.createImapClient, mailAddress, password, logger: scopedLogger });
         runtime.imapIdleAvailability.set(session.sessionId, imapIdleAvailable);
       }
       finish(200, responsePayload(runtime, 'ok', requestDetails, { imapIdleAvailable }));

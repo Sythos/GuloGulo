@@ -38,13 +38,17 @@ export function createProductionRuntimeServer({ createImapClient, webauthn, envi
       webauthn: webauthn ?? resolveProductionWebAuthn({ config: mfaConfig, ...(environment === undefined ? {} : { environment }), logger, clock: options.clock }),
     });
   })();
+  const localMailClients = createLocalMailClients(config ?? {}, { logger });
+  // An injected IMAP factory also serves the live-update stream and the idle probe, so no route opens a second, real IMAP connection.
+  const mailClients = options.mailClients ?? (createImapClient === undefined ? undefined : { createImapClient, createSmtpClient: localMailClients.createSmtpClient });
   return createRuntimeServer({
     ...options,
+    ...(mailClients === undefined ? {} : { mailClients }),
     mfaGate,
     apiResources: {
       ...createProductionApiResources({
         davStore,
-        createImapClient: createImapClient ?? createLocalMailClients(config ?? {}, { logger }).createImapClient,
+        createImapClient: createImapClient ?? localMailClients.createImapClient,
         discoveryContract: options.discoveryContract ?? config?.discoveryContract,
       }),
       ...options.apiResources,
