@@ -144,10 +144,31 @@ monotonic signature counters. Registration and assertion challenges are
 single-use. Private-key-shaped input is rejected so a caller cannot accidentally
 send key material into a metadata contract.
 
-The cryptographic verifier remains an explicit adapter because the project has
-not selected a WebAuthn library yet. When one is introduced, pin its latest
-stable release in `package.json` and lockfile, keep origin/RP checks in this
-policy layer, and add browser and authenticator interoperability tests.
+The production runtime builds this manager in `src/runtime/webauthn.ts`
+(`createProductionRuntimeServer` injects it into the MFA gate). The signature
+check uses `node:crypto`: the browser sends the credential public key as SPKI
+DER (`getPublicKey()`), and the verifier supports ES256 (P-256) and RS256 (2048
+bits or more) keys. Registration uses `attestation: "none"`, so no attestation
+statement is trusted. No third-party WebAuthn library or CBOR decoder is used.
+
+Credential records (including the revocation time and the signature counter)
+are kept per tenant and user in one JSON file, mode `0600`, which is replaced
+atomically on every change. A key that cannot be stored does not satisfy the
+factor.
+
+Settings (environment):
+
+| Variable | Meaning |
+|---|---|
+| `GULOGULO_WEBAUTHN_ORIGINS` | Comma-separated HTTPS origins of the web application. Turns WebAuthn on. |
+| `GULOGULO_WEBAUTHN_RP_ID` | Relying-party ID. Default: host of the first origin. |
+| `GULOGULO_WEBAUTHN_STORE_PATH` | Persistent, writable file. Default: `/var/lib/gulogulo/mfa/webauthn-credentials.json`. |
+| `GULOGULO_WEBAUTHN_REQUIRE_UV` | `true` demands user verification. Default: `false`. |
+
+Start-up validates these settings. With `webAuth.webauthn: required`, a missing
+origin, an invalid origin or RP ID, or an unwritable store stops the runtime
+with an actionable error. With `optional`, a missing origin keeps WebAuthn off
+and logs a warning; an invalid value still stops start-up.
 
 ## Recovery codes
 
@@ -197,8 +218,9 @@ TOTP and recovery managers keep their own lockouts across challenges.
 A new factor may only be added once every factor the user already has is
 satisfied in the challenge. A user with no factor yet can enroll after the
 password alone, so the password is the only protection until the first
-enrollment. WebAuthn is fail-closed: `required` without an injected
-`credentialVerifier` manager answers `503` at login.
+enrollment. WebAuthn is fail-closed: `required` without a WebAuthn manager
+answers `503` at login, and the production runtime refuses to start in that
+state.
 
 ## Test and integration commands
 
@@ -234,11 +256,14 @@ M6 intentionally leaves these production tasks for later integration work:
 
 - transactional persistence in external PostgreSQL;
 - LDAP password update and account lock mapping;
-- a selected WebAuthn verifier and browser interoperability tests;
+- browser and authenticator interoperability tests for WebAuthn (the server
+  flow is tested with a software authenticator only);
 - encrypted secret-store/key-ring rotation;
-- persistent TOTP, recovery-code and WebAuthn factor stores (the runtime gate
-  currently keeps factors in memory under an ephemeral key, so they do not
-  survive a restart) and the browser WebAuthn ceremony UI;
+- persistent TOTP and recovery-code factor stores (the runtime gate currently
+  keeps them in memory under an ephemeral key, so they do not survive a
+  restart). WebAuthn credentials are already persistent;
+- a shared WebAuthn credential store for several runtime instances (the
+  current store is one file);
 - MCP route wiring;
 - live Postfix/Dovecot queue and audit sinks.
 
