@@ -80,6 +80,42 @@ the configuration file. A scanner failure cannot be configured as permissive.
 The full mail behavior, adapter interfaces, queue states, Sieve rules, and
 vendor-wiring checklist are in [M3 mail core](mail-core.md).
 
+## Tenant discovery
+
+The server derives the tenant discovery contract from the standard
+configuration. Set the `tenant` section, or the matching variables:
+
+| Setting | Variable | Meaning |
+|---|---|---|
+| `tenant.id` | `GULOGULO_TENANT_ID` | Tenant identifier. Required. It must be the same as `tenant.domain` in lowercase. |
+| `tenant.domain` | `GULOGULO_TENANT_DOMAIN` | Public tenant domain. Required. |
+| `tenant.publicOrigin` | `GULOGULO_TENANT_PUBLIC_ORIGIN` | HTTPS origin of the web and DAV service. Default: `https://<domain>`. The host must match the domain. |
+| `tenant.mailHost` | `GULOGULO_TENANT_MAIL_HOST` | Host name of the IMAP, SMTP and POP3S services. Default: the domain. |
+
+Sign-in uses the email domain in lowercase as the tenant identifier. With a
+different `tenant.id`, no user can read `/api/discovery`.
+
+The service ports and TLS modes come from the `mail` section
+(`imapsPort`, `smtpSubmissionPort`, `smtpSubmissionTls`, `pop3sEnabled`).
+CalDAV and CardDAV use the host and port of `tenant.publicOrigin` and the
+path `/dav/`.
+
+The server publishes `/api/discovery` and the `.well-known` paths for this
+tenant only. A signed-in user of another tenant does not receive the document.
+
+Startup behavior:
+
+- If no `tenant` setting exists, discovery stays disabled. The server logs
+  `discovery_not_configured`. `/api/discovery` returns 503 and the
+  `.well-known` paths return 404.
+- If only one of `tenant.id` and `tenant.domain` exists, startup fails with a
+  configuration error.
+- If `tenant.id` is not the same as `tenant.domain` in lowercase, startup fails
+  with a configuration error.
+- If an endpoint is not valid, startup fails with a configuration error. Private
+  or reserved hosts, an origin host that differs from the domain, and plaintext
+  TLS settings are not valid.
+
 ## Optional upstream Plesk or cPanel
 
 The optional `controlPanel` section describes a tenant's upstream hosting
