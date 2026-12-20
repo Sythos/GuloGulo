@@ -5,6 +5,8 @@
 import { loadConfig } from './config.js';
 import { createLogger } from './logger.js';
 import { createEnvironmentSecretResolver, createPlatformAdapterForTarget, createProvisionedLoginAuthenticator, resolvePlatformTarget } from './login.js';
+import { ProjectedSecretFileStore, createSecretResolver } from '../core/secrets/index.ts';
+import { MFA_PROTECTION_KEY_REFERENCE, createDurableMfaGate, parseMfaProtectionKey } from './mfa.ts';
 import { createFixtureLoginAuthenticator, startServer, stopServer } from './server.js';
 import { createProductionRuntimeServer } from './wiring.js';
 import type { RuntimeServer } from './server.js';
@@ -60,12 +62,41 @@ async function resolveDavStore(config: ReturnType<typeof loadConfig>, logger: Lo
   }
 }
 
+/**
+ * Builds the MFA gate with durable factor state when `GULOGULO_MFA_STATE_DIR`
+ * (absolute path on a shared durable volume) is set. The 32-byte sealing key
+ * comes from the secret reference `mfa/protection-key`: a projected secret file
+ * in `GULOGULO_SECRETS_DIR` (file `mfa-protection-key`), or else
+ * `GULOGULO_SECRET_MFA_PROTECTION_KEY`. A missing or invalid key stops the
+ * start; a new key is never generated. Without the state directory the default
+ * in-memory gate stays active and a warning is logged.
+ */
+async function resolveMfaGate(config: ReturnType<typeof loadConfig>, logger: Logger, environment = process.env) {
+  const stateDirectory = environment.GULOGULO_MFA_STATE_DIR;
+  if (typeof stateDirectory !== 'string' || stateDirectory.length === 0) {
+    logger.warn('mfa_state_not_persistent', { reason: 'GULOGULO_MFA_STATE_DIR is not set' });
+    return undefined;
+  }
+  const secretsDirectory = environment.GULOGULO_SECRETS_DIR;
+  const resolveSecret = typeof secretsDirectory === 'string' && secretsDirectory.length > 0
+    ? createSecretResolver(new ProjectedSecretFileStore({
+      source: 'docker-secret-file',
+      rootDirectory: secretsDirectory,
+      references: { [MFA_PROTECTION_KEY_REFERENCE]: 'mfa-protection-key' },
+    }))
+    : createEnvironmentSecretResolver(environment);
+  const value = await resolveSecret(MFA_PROTECTION_KEY_REFERENCE);
+  if (value === undefined) throw new Error('MFA protection key is not available');
+  return createDurableMfaGate({ config, stateDirectory, protectionKey: parseMfaProtectionKey(value) });
+}
+
 async function main() {
   const config = loadConfig();
   const logger = createLogger(loggerOptions(config));
   const authenticateLogin = resolveLoginAuthenticator(config, logger);
   const davStore = await resolveDavStore(config, logger);
-  runtime = createProductionRuntimeServer({ config, logger, authenticateLogin, davStore });
+  const mfaGate = await resolveMfaGate(config, logger);
+  runtime = createProductionRuntimeServer({ config, logger, authenticateLogin, davStore, ...(mfaGate === undefined ? {} : { mfaGate }) });
   await startServer(runtime);
 
   const shutdown = async (signal: string) => {

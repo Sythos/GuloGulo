@@ -4,7 +4,14 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 
-import { createAesGcmSecretProtector, createRecoveryCodeManager, createTotpManager } from '../core/auth/index.ts';
+import {
+  createAesGcmSecretProtector,
+  createDurableFactorStore,
+  createRecoveryCodeManager,
+  createTotpManager,
+  recoveryFactorCodec,
+  totpFactorCodec,
+} from '../core/auth/index.ts';
 import type { SessionIdentity } from '../web/security/session-manager.ts';
 
 /**
@@ -425,6 +432,59 @@ export function createDefaultMfaGate({ config, clock, webauthn, recovery }: { co
       totp: createInMemoryTotpManager({ clock: totpClock, key: randomBytes(32) }),
     }),
     ...(policy.recoveryCodes ? { recovery: recovery ?? createInMemoryRecoveryManager({ clock: totpClock }) } : {}),
+    ...(webauthn === undefined || policy.webauthn === 'disabled' ? {} : { webauthn }),
+  });
+}
+
+/** Secret-store reference of the 32-byte key that seals TOTP secrets at rest. */
+export const MFA_PROTECTION_KEY_REFERENCE = 'mfa/protection-key';
+
+/** Decodes a base64 or base64url secret value into the 32-byte AES-GCM key. Any other length fails closed. */
+export function parseMfaProtectionKey(value: string): Buffer {
+  const key = Buffer.from(value.trim(), 'base64url');
+  if (key.length !== 32) throw new MfaUnavailableError('protection key must decode to 32 bytes');
+  return key;
+}
+
+export interface DurableMfaGateOptions {
+  readonly config: unknown;
+  readonly clock?: () => Date;
+  readonly webauthn?: MfaWebAuthnManager;
+  /** Absolute directory on a durable volume shared by every runtime instance. */
+  readonly stateDirectory: string;
+  /** Stable 32-byte key from the secret store. A new key makes stored TOTP secrets unreadable. */
+  readonly protectionKey: Buffer;
+}
+
+/**
+ * Production gate: factor state lives in write-through stores under
+ * `stateDirectory` (`totp-factors.json`, `recovery-factors.json`). The stores
+ * reload when another instance changes a file and lock around every check and
+ * write, so a recovery code or a TOTP step is consumed once across instances.
+ * Pending login challenges stay in memory and never reach the stores. A store
+ * error fails the step, so MFA is never skipped. A new protection key makes
+ * stored TOTP secrets unreadable: enroll the factors again, or keep the old key.
+ */
+export function createDurableMfaGate({ config, clock, webauthn, stateDirectory, protectionKey }: DurableMfaGateOptions): MfaGate {
+  const policy = mfaPolicyFromConfig(config);
+  const clockFn = clock ?? (() => new Date());
+  const totpClock = () => clockFn().getTime();
+  return createMfaGate({
+    policy,
+    clock: clockFn,
+    ...(policy.totp === 'disabled' ? {} : {
+      totp: createTotpManager({
+        clock: totpClock,
+        secretProtector: createAesGcmSecretProtector({ key: protectionKey }),
+        factors: createDurableFactorStore({ file: `${stateDirectory}/totp-factors.json`, codec: totpFactorCodec }),
+      }),
+    }),
+    ...(policy.recoveryCodes ? {
+      recovery: createRecoveryCodeManager({
+        clock: totpClock,
+        factors: createDurableFactorStore({ file: `${stateDirectory}/recovery-factors.json`, codec: recoveryFactorCodec }),
+      }),
+    } : {}),
     ...(webauthn === undefined || policy.webauthn === 'disabled' ? {} : { webauthn }),
   });
 }
