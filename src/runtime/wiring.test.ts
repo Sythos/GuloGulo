@@ -52,6 +52,7 @@ class FakeImapClient implements ImapClient {
   static connectError: Error | null = null;
   static logins: string[] = [];
   static selected: string[] = [];
+  static selectError: Error | null = null;
   private mailbox: ImapMessageSummary[] = [];
   private user = '';
   async connect(): Promise<void> { if (FakeImapClient.connectError !== null) throw FakeImapClient.connectError; }
@@ -63,9 +64,10 @@ class FakeImapClient implements ImapClient {
   }
   async select(name: string): Promise<ImapMailboxStatus> {
     FakeImapClient.selected.push(name);
+    if (FakeImapClient.selectError !== null) throw FakeImapClient.selectError;
     if (name !== 'INBOX') {
       const folder = FOLDERS[this.user]?.[name];
-      if (folder === undefined) throw imapClientError('command failed: NO [NONEXISTENT] Mailbox does not exist', 'COMMAND_REJECTED');
+      if (folder === undefined) throw imapClientError('command failed: NO [NONEXISTENT] Mailbox does not exist', 'COMMAND_REJECTED', 'NONEXISTENT');
       this.mailbox = folder;
     }
     return { exists: this.mailbox.length, uidNext: null };
@@ -230,6 +232,7 @@ async function login(runtime: TestRuntime, email: string): Promise<string> {
 
 async function withRuntime(options: { davStore?: DavStore }, run: (runtime: TestRuntime) => Promise<void>): Promise<void> {
   FakeImapClient.connectError = null;
+  FakeImapClient.selectError = null;
   FakeImapClient.logins = [];
   const runtime = createTestRuntime(options);
   await startServer(runtime);
@@ -352,6 +355,27 @@ test('mail folder and search report a backend error as 503', async () => {
       assert.equal(response.statusCode, 503, query);
       assert.equal(jsonObject(response.body.error).code, 'RESOURCE_UNAVAILABLE');
       assert.equal(Object.hasOwn(response.body, 'messages'), false);
+    }
+  });
+});
+
+test('a SELECT failure other than NONEXISTENT is a 503, never an empty folder', async () => {
+  await withRuntime({}, async (runtime) => {
+    const cookie = await login(runtime, 'alice@acme.example');
+    const failures = [
+      imapClientError('command failed: NO [SERVERBUG] Internal error occurred', 'COMMAND_REJECTED', 'SERVERBUG'),
+      imapClientError('command failed: NO [NOPERM] Access denied', 'COMMAND_REJECTED', 'NOPERM'),
+      imapClientError('command failed: NO Mailbox is unavailable', 'COMMAND_REJECTED'),
+    ];
+    for (const failure of failures) {
+      FakeImapClient.selectError = failure;
+      for (const query of ['folder=sent', 'folder=sent&q=report']) {
+        const response = await requestJson(runtime, `/api/mail/messages?${query}`, { headers: { cookie } });
+        assert.equal(response.statusCode, 503, `${failure.message} ${query}`);
+        assert.equal(jsonObject(response.body.error).code, 'RESOURCE_UNAVAILABLE');
+        assert.equal(Object.hasOwn(response.body, 'messages'), false);
+        assert.equal(response.raw.includes('SERVERBUG'), false);
+      }
     }
   });
 });

@@ -91,11 +91,16 @@ export interface ImapClient {
 
 interface CodedError extends Error {
   readonly code: string;
+  /** The bracketed response code of a tagged NO answer (RFC 5530), upper case, for example `NONEXISTENT`. */
+  readonly responseCode?: string;
 }
 
-function imapClientError(message: string, code = 'IMAP_CLIENT_ERROR'): CodedError {
+function imapClientError(message: string, code = 'IMAP_CLIENT_ERROR', responseCode?: string): CodedError {
   const error = new Error(`IMAP client error: ${message}`) as CodedError;
   Object.defineProperty(error, 'code', { configurable: true, enumerable: true, value: code, writable: false });
+  if (responseCode !== undefined) {
+    Object.defineProperty(error, 'responseCode', { configurable: true, enumerable: true, value: responseCode, writable: false });
+  }
   return error;
 }
 
@@ -105,6 +110,7 @@ const DEFAULT_IDLE_REFRESH_MS = 25 * 60_000;
 const CRLF = '\r\n';
 const UNSAFE_CONTROL_CHARS = /[\r\n\0]/u;
 const EXISTS_OR_EXPUNGE = /^\*\s+(\d+)\s+(EXISTS|EXPUNGE)\b/iu;
+const NO_RESPONSE_CODE = /^NO\s+\[([A-Z0-9-]+)(?:\s[^\]]*)?\]/iu;
 const UIDNEXT = /UIDNEXT\s+(\d+)/iu;
 const LITERAL_SUFFIX = /\{(\d+)\}$/u;
 const FETCH_FLAGS = /FLAGS\s+\(([^)]*)\)/iu;
@@ -360,7 +366,8 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
         const rest = line.slice(tag.length + 1);
         const status = rest.split(' ', 1)[0];
         if (status === 'OK') return untagged;
-        throw imapClientError(`command failed: ${rest}`, status === 'NO' ? 'COMMAND_REJECTED' : 'PROTOCOL_ERROR');
+        const responseCode = NO_RESPONSE_CODE.exec(rest)?.[1].toUpperCase();
+        throw imapClientError(`command failed: ${rest}`, status === 'NO' ? 'COMMAND_REJECTED' : 'PROTOCOL_ERROR', responseCode);
       }
       untagged.push(line);
       let current = line;

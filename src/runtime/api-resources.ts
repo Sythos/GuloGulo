@@ -7,7 +7,8 @@
 // resource is derived only from the authenticated session's tenant/user scope:
 // mail is read over IMAP with the session's own mailbox login, CalDAV/CardDAV
 // objects come from the tenant-scoped PostgreSQL stores, discovery from the
-// tenant-bound contract. Nothing here catches a backend failure — a missing or
+// tenant-bound contract. Nothing here catches a backend failure (except a mail
+// folder that the server reports as NONEXISTENT, which is an empty folder) — a missing or
 // failing backend must reach `server.ts` as an error (503), never as an empty
 // list.
 
@@ -104,8 +105,13 @@ export function createProductionApiResources({
         try {
           status = await client.select(mailbox);
         } catch (error) {
-          // A folder the server has not created yet (for example Sent before the first send) is an empty folder.
-          if (mailbox !== 'INBOX' && error !== null && typeof error === 'object' && 'code' in error && error.code === 'COMMAND_REJECTED') {
+          // Only an explicit NONEXISTENT answer means the folder is not created yet (for example Sent before the first send).
+          // Every other SELECT failure is a backend error and must reach server.ts as a 503.
+          if (
+            mailbox !== 'INBOX' && error !== null && typeof error === 'object'
+            && 'code' in error && error.code === 'COMMAND_REJECTED'
+            && 'responseCode' in error && error.responseCode === 'NONEXISTENT'
+          ) {
             return { folder, total: 0, search, messages: [] };
           }
           throw error;
