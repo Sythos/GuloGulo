@@ -8,6 +8,7 @@ import { createEnvironmentSecretResolver, createPlatformAdapterForTarget, create
 import { ProjectedSecretFileStore, createSecretResolver } from '../core/secrets/index.ts';
 import { MFA_PROTECTION_KEY_REFERENCE, createDurableMfaGate, parseMfaProtectionKey } from './mfa.ts';
 import { createFixtureLoginAuthenticator, startServer, stopServer } from './server.js';
+import { resolveProductionWebAuthn } from './webauthn.ts';
 import { createProductionRuntimeServer } from './wiring.js';
 import type { RuntimeServer } from './server.js';
 import type { Logger } from './logger.js';
@@ -68,8 +69,9 @@ async function resolveDavStore(config: ReturnType<typeof loadConfig>, logger: Lo
  * comes from the secret reference `mfa/protection-key`: a projected secret file
  * in `GULOGULO_SECRETS_DIR` (file `mfa-protection-key`), or else
  * `GULOGULO_SECRET_MFA_PROTECTION_KEY`. A missing or invalid key stops the
- * start; a new key is never generated. Without the state directory the default
- * in-memory gate stays active and a warning is logged.
+ * start; a new key is never generated. WebAuthn uses the same settings as the
+ * default gate. Without the state directory the default gate of `wiring.ts`
+ * stays active and a warning is logged.
  */
 async function resolveMfaGate(config: ReturnType<typeof loadConfig>, logger: Logger, environment = process.env) {
   const stateDirectory = environment.GULOGULO_MFA_STATE_DIR;
@@ -87,7 +89,9 @@ async function resolveMfaGate(config: ReturnType<typeof loadConfig>, logger: Log
     : createEnvironmentSecretResolver(environment);
   const value = await resolveSecret(MFA_PROTECTION_KEY_REFERENCE);
   if (value === undefined) throw new Error('MFA protection key is not available');
-  return createDurableMfaGate({ config, stateDirectory, protectionKey: parseMfaProtectionKey(value) });
+  const protectionKey = parseMfaProtectionKey(value);
+  const webauthn = resolveProductionWebAuthn({ config, environment, logger });
+  return createDurableMfaGate({ config, stateDirectory, protectionKey, ...(webauthn === undefined ? {} : { webauthn }) });
 }
 
 async function main() {
