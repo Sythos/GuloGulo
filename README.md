@@ -306,10 +306,14 @@ the checked contracts belongs in [INSTALL.md](INSTALL.md).
   accepted and some are rejected, `src/core/mail/smtp-queue-adapter.ts` marks
   the whole queue entry `delivered` and keeps the rejected recipients only in
   the returned result, with no retry or bounce state for them;
-- [ ] wire the IMAP IDLE adapter (`src/core/mail/imap-idle-adapter.ts`) into
-  the running server so that a continuing watch delivers mailbox changes to
-  the event transport; today the server only runs the one-shot capability
-  probe (`src/core/mail/imap-idle-probe.ts`);
+- [x] authenticated `GET /api/events` stream (`src/runtime/mail-events.ts`):
+  one IMAP IDLE watch for each open stream, using the session's own mail login;
+  it sends `mail.new` metadata events, a heartbeat, and ends on logout or after
+  10 minutes. The browser (`web/src/app.ts`) stops mail polling only while this
+  stream is open and starts polling again when it fails or closes. The stream
+  does not use the IDLE adapter (`src/core/mail/imap-idle-adapter.ts`) and does
+  not support `Last-Event-ID` replay or tenant-wide broadcast; the lost-socket
+  gap in the reconnect item above still applies between two stream restarts;
 - [x] persistent DAV backend: PostgreSQL-backed CalDAV/CardDAV storage
   (`src/core/dav/caldav/postgres-caldav-store.ts`,
   `src/core/dav/carddav/postgres-carddav-store.ts`,
