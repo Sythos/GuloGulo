@@ -38,6 +38,7 @@ type ApplicationState = {
   account: AuthenticatedSession['user'] | undefined;
   eventStream: { close(): void } | undefined;
   imapIdleAvailable: boolean | undefined;
+  eventStreamConnected: boolean;
   mailAutoRefreshTimer: number | undefined;
   mfa?: { token: string; pending: JsonRecord | undefined } | undefined;
 };
@@ -513,6 +514,7 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     account: undefined,
     eventStream: undefined,
     imapIdleAvailable: undefined,
+    eventStreamConnected: false,
     mailAutoRefreshTimer: undefined,
   };
 
@@ -669,6 +671,7 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     state.eventStream?.close();
     state.eventStream = undefined;
     state.imapIdleAvailable = undefined;
+    state.eventStreamConnected = false;
     stopMailAutoRefresh();
     renderIdleNotice();
     api.setCsrfToken?.('');
@@ -742,6 +745,12 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
   }
 
   function setConnectionState(value: StreamState) {
+    const connected = value === 'connected' && state.authentication === 'signed-in';
+    if (connected !== state.eventStreamConnected) {
+      state.eventStreamConnected = connected;
+      // Skip until the IMAP IDLE probe has answered; it applies the timer itself.
+      if (state.imapIdleAvailable !== undefined) applyMailAutoRefresh();
+    }
     if (!connectionState) return;
     const labels = { connected: 'Live updates connected', error: 'Live updates unavailable', unsupported: 'Live updates unavailable' };
     connectionState.textContent = labels[value] ?? 'Connecting…';
@@ -762,7 +771,10 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
 
   function applyMailAutoRefresh() {
     stopMailAutoRefresh();
-    if (state.imapIdleAvailable !== false) return;
+    // Polling stops only when IMAP IDLE works AND the browser event stream is
+    // open. An IDLE capability alone does not prove that events reach the browser.
+    if (state.imapIdleAvailable === true && state.eventStreamConnected) return;
+    if (state.imapIdleAvailable === undefined) return;
     const minutes = readManualMailRefreshIntervalMinutes(windowRef);
     state.mailAutoRefreshTimer = windowRef.setInterval(() => void loadFolder(state.activeFolder), minutes * 60_000);
   }
