@@ -149,6 +149,19 @@ Author: Sythos (https://www.sythos.net)
       </div>
     </main>
 
+    <main class="login-shell" id="logout-pending" aria-labelledby="logout-pending-heading" hidden>
+      <div class="login-card">
+        <section class="login-panel">
+          <p class="eyebrow">Gulo Gulo</p>
+          <h1 id="logout-pending-heading">Sign out not confirmed</h1>
+          <div class="login-error" id="logout-pending-error" role="alert" aria-live="assertive" tabindex="-1">
+            The server did not confirm the sign out. Your session can still be active.
+          </div>
+          <button class="button button-primary" id="logout-retry" type="button">Retry sign out</button>
+        </section>
+      </div>
+    </main>
+
     <div class="app-shell" id="app-shell" hidden>
       <header class="app-header">
         <div class="brand-lockup">

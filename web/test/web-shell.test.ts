@@ -24,6 +24,7 @@ type AppModule = {
   readonly formatMessageTime: (message: unknown, userTimeZone: string, locale?: string) => string;
   readonly parseRealtimeMetadata: (value: unknown) => Record<string, string> | undefined;
   readonly readAuthenticatedSession: (payload: unknown) => { readonly user: { readonly email: string } } | undefined;
+  readonly requestLogout: (api: { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> }) => Promise<boolean>;
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
   readonly readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => 'available' | 'unavailable' | 'invalid';
@@ -181,6 +182,92 @@ await assert.rejects(
   { message: 'Request failed with HTTP 503', status: 503, code: '' },
 );
 
+// Logout must be confirmed by the server. A fake server keeps the session state for the checks.
+let serverSessionActive = true;
+let logoutMode: 'network-error' | 'server-error' | 'ok' = 'network-error';
+const logoutFetch: FetchLike = async (url) => {
+  const respond = (status: number, body: unknown): FetchResponse => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name === 'content-type' ? 'application/json' : null },
+    json: async () => body,
+  });
+  if (url === '/api/session/logout') {
+    if (logoutMode === 'network-error') throw new TypeError('network down');
+    if (logoutMode === 'server-error') return respond(500, { error: { code: 'INTERNAL', message: 'failed' } });
+    const wasActive = serverSessionActive;
+    serverSessionActive = false;
+    return wasActive ? respond(200, { authenticated: false }) : respond(401, { error: { code: 'UNAUTHORIZED', message: 'No session' } });
+  }
+  return serverSessionActive
+    ? respond(200, { user: { email: 'alice@gulogulo.test' }, csrfToken })
+    : respond(401, { error: { code: 'UNAUTHORIZED', message: 'No session' } });
+};
+const logoutApi = app.createApiClient({ fetchFn: logoutFetch, documentRef: fakeDocument, config: { apiBase: '/api' } });
+assert.equal(await app.requestLogout(logoutApi), false, 'a network failure must not confirm the logout');
+assert.equal(serverSessionActive, true);
+assert.ok((await logoutApi.request('/session') as { user?: unknown }).user, 'reload after a failed logout restores the session');
+logoutMode = 'server-error';
+assert.equal(await app.requestLogout(logoutApi), false, 'a server error must not confirm the logout');
+assert.equal(serverSessionActive, true);
+logoutMode = 'ok';
+assert.equal(await app.requestLogout(logoutApi), true, 'a successful retry confirms the logout');
+assert.equal(serverSessionActive, false);
+await assert.rejects(() => logoutApi.request('/session'), (error: unknown) => (error as { status?: number }).status === 401);
+assert.equal(await app.requestLogout(logoutApi), true, 'HTTP 401 means that no session exists');
+
+// An expired CSRF token must be refreshed through GET /session before one more logout request.
+function createCsrfLogoutCase(options: { logoutAlwaysRejected?: boolean; sessionNetworkError?: boolean; logoutStatus?: number; logoutCode?: string } = {}) {
+  const expiredToken = 'E'.repeat(43);
+  const meta: ElementLike = { content: expiredToken };
+  const urls: string[] = [];
+  const state = { sessionActive: true };
+  const respond = (status: number, body: unknown): FetchResponse => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name === 'content-type' ? 'application/json' : null },
+    json: async () => body,
+  });
+  const fetchFn: FetchLike = async (url, fetchOptions) => {
+    urls.push(url);
+    if (url === '/api/session/logout') {
+      const sent = (fetchOptions.headers as { get: (name: string) => string | null }).get('x-csrf-token');
+      if (options.logoutStatus !== undefined) return respond(options.logoutStatus, { error: { code: options.logoutCode ?? 'OTHER', message: 'rejected' } });
+      if (options.logoutAlwaysRejected || sent !== csrfToken) return respond(403, { error: { code: 'CSRF_INVALID', message: 'The request could not be verified.' } });
+      state.sessionActive = false;
+      return respond(200, { authenticated: false });
+    }
+    if (options.sessionNetworkError) throw new TypeError('network down');
+    return respond(200, { user: { email: 'alice@gulogulo.test' }, csrfToken });
+  };
+  const csrfApi = app.createApiClient({
+    fetchFn,
+    documentRef: { body: { dataset: {} }, querySelector: (selector: string) => selector === 'meta[name="csrf-token"]' ? meta : null },
+    config: { apiBase: '/api' },
+  });
+  return { csrfApi, urls, state };
+}
+
+const expiredCase = createCsrfLogoutCase();
+assert.equal(await app.requestLogout(expiredCase.csrfApi), true, 'an expired CSRF token is refreshed and the logout is sent again');
+assert.equal(expiredCase.state.sessionActive, false);
+assert.deepEqual(expiredCase.urls, ['/api/session/logout', '/api/session', '/api/session/logout']);
+
+const rejectedCase = createCsrfLogoutCase({ logoutAlwaysRejected: true });
+assert.equal(await app.requestLogout(rejectedCase.csrfApi), false, 'a repeated CSRF rejection does not confirm the logout');
+assert.equal(rejectedCase.state.sessionActive, true);
+assert.equal(rejectedCase.urls.filter((url) => url === '/api/session/logout').length, 2);
+
+const refreshFailureCase = createCsrfLogoutCase({ sessionNetworkError: true });
+assert.equal(await app.requestLogout(refreshFailureCase.csrfApi), false, 'a failed token refresh does not confirm the logout');
+assert.equal(refreshFailureCase.state.sessionActive, true);
+
+for (const variant of [{ logoutStatus: 500, logoutCode: 'INTERNAL' }, { logoutStatus: 403, logoutCode: 'FORBIDDEN' }]) {
+  const otherCase = createCsrfLogoutCase(variant);
+  assert.equal(await app.requestLogout(otherCase.csrfApi), false);
+  assert.deepEqual(otherCase.urls, ['/api/session/logout'], 'other errors do not refresh the token');
+}
+
 const config = app.buildWebConfig({
   body: { dataset: {
     apiBase: '/api',
@@ -290,6 +377,8 @@ assert.match(html, /src="\.\.\/assets\/gulo-gulo-calendar-mail\.png"/);
 assert.match(html, /width="128"[\s\S]*height="128"/);
 assert.ok(html.indexOf('id="login-form"') < html.indexOf('class="login-art"'), 'the login form must remain first in DOM order');
 assert.match(html, /id="app-shell" hidden/);
+assert.match(html, /id="logout-pending"[\s\S]*?hidden>/);
+assert.match(html, /id="logout-retry"/);
 assert.match(html, /aria-live="polite"/);
 assert.match(html, /type="module"/);
 assert.match(html, /data-view="calendar"/);
