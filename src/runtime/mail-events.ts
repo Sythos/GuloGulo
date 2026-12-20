@@ -22,39 +22,46 @@ export interface MailEventStreamOptions {
   readonly createImapClient: () => ImapClient;
   readonly mailAddress: string;
   readonly password: string;
+  /** Cancels a stream that is still starting and ends an open one. */
+  readonly signal: AbortSignal;
+  /** False when the session is no longer signed in. The stream then does not open. */
+  readonly isActive: () => boolean;
   readonly heartbeatMs?: number;
   readonly maxLifetimeMs?: number;
   readonly logger?: { readonly warn?: (event: string, details?: Record<string, unknown>) => void };
 }
 
 export interface MailEventStream {
-  /** Stops the IMAP watch, ends the response and clears every timer. Safe to call more than once. */
+  /** Cancels the startup or ends the open stream. Safe to call more than once. */
   readonly close: () => void;
 }
 
 /**
- * Opens the IMAP IDLE watch first. Rejects when the watch cannot start, before
- * any byte is written, so the caller can answer with a normal error status.
+ * Opens the IMAP IDLE watch first. Rejects when the watch cannot start or the
+ * stream is cancelled, before any byte is written, so the caller can answer
+ * with a normal error status. The stream ends when the IMAP connection is
+ * lost, so the browser polls again and reconnects.
  */
-export async function openMailEventStream(options: MailEventStreamOptions): Promise<MailEventStream> {
-  const { response, mailAddress, password } = options;
+export async function openMailEventStream(options: MailEventStreamOptions): Promise<void> {
+  const { response, mailAddress, password, signal } = options;
   const client = options.createImapClient();
+  const timers: { heartbeat?: ReturnType<typeof setInterval>; lifetime?: ReturnType<typeof setTimeout> } = {};
   let idleSession: { readonly stop: () => Promise<void> } | undefined;
   let sequence = 0;
+  let opened = false;
   let closed = false;
-  let heartbeat: ReturnType<typeof setInterval> | undefined;
-  let lifetime: ReturnType<typeof setTimeout> | undefined;
+  let watchLost = false;
 
   function write(chunk: string): void {
-    if (closed || response.writableEnded || response.destroyed) return;
+    if (!opened || closed || response.writableEnded || response.destroyed) return;
     response.write(chunk);
   }
 
   function close(): void {
     if (closed) return;
     closed = true;
-    if (heartbeat !== undefined) clearInterval(heartbeat);
-    if (lifetime !== undefined) clearTimeout(lifetime);
+    clearInterval(timers.heartbeat);
+    clearTimeout(timers.lifetime);
     const session = idleSession;
     void (async () => {
       try {
@@ -67,37 +74,60 @@ export async function openMailEventStream(options: MailEventStreamOptions): Prom
     if (!response.writableEnded) response.end();
   }
 
-  try {
-    await client.connect();
-    await client.login(mailAddress, password);
-    await client.select(MAILBOX);
-    idleSession = await client.idle((event) => {
-      if (event.kind !== 'exists') return;
-      sequence += 1;
-      const data = JSON.stringify({ eventType: 'mail.new', source: 'imap-idle', mailbox: MAILBOX, sequence, eventId: `mail-${sequence}` });
-      write(`id: ${sequence}\nevent: mail.new\ndata: ${data}\n\n`);
-    });
-  } catch (error) {
-    client.close();
-    throw error;
+  function assertActive(): void {
+    if (signal.aborted || watchLost || !options.isActive()) throw new Error('mail event stream was cancelled');
   }
 
-  response.writeHead(200, {
-    'content-type': 'text/event-stream; charset=utf-8',
-    'cache-control': 'no-store',
-    connection: 'keep-alive',
-    'x-accel-buffering': 'no',
+  async function start(): Promise<void> {
+    try {
+      assertActive();
+      await client.connect();
+      assertActive();
+      await client.login(mailAddress, password);
+      assertActive();
+      await client.select(MAILBOX);
+      assertActive();
+      idleSession = await client.idle((event) => {
+        if (event.kind !== 'exists') return;
+        sequence += 1;
+        const data = JSON.stringify({ eventType: 'mail.new', source: 'imap-idle', mailbox: MAILBOX, sequence, eventId: `mail-${sequence}` });
+        write(`id: ${sequence}\nevent: mail.new\ndata: ${data}\n\n`);
+      }, () => {
+        watchLost = true;
+        if (opened) close();
+      });
+      assertActive();
+    } catch (error) {
+      client.close();
+      throw error;
+    }
+
+    response.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    opened = true;
+    write('retry: 5000\n\n');
+    timers.heartbeat = setInterval(() => write(': keep-alive\n\n'), options.heartbeatMs ?? MAIL_EVENT_HEARTBEAT_MS);
+    timers.heartbeat.unref?.();
+    timers.lifetime = setTimeout(close, options.maxLifetimeMs ?? MAIL_EVENT_STREAM_MAX_LIFETIME_MS);
+    timers.lifetime.unref?.();
+  }
+
+  // An IMAP step can take many seconds, so a cancellation does not wait for it.
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    signal.addEventListener('abort', () => {
+      if (opened) { close(); return; }
+      client.close();
+      reject(new Error('mail event stream was cancelled'));
+    }, { once: true });
   });
-  write('retry: 5000\n\n');
-  heartbeat = setInterval(() => write(': keep-alive\n\n'), options.heartbeatMs ?? MAIL_EVENT_HEARTBEAT_MS);
-  heartbeat.unref?.();
-  lifetime = setTimeout(close, options.maxLifetimeMs ?? MAIL_EVENT_STREAM_MAX_LIFETIME_MS);
-  lifetime.unref?.();
-  response.on('close', close);
-  return Object.freeze({ close });
+  await Promise.race([start(), cancelled]);
 }
 
-/** Tracks open streams per session so logout can close every one of them. */
+/** Tracks starting and open streams per session so logout can close every one of them. */
 export function createMailEventRegistry() {
   const streams = new Map<string, Set<MailEventStream>>();
   return Object.freeze({

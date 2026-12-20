@@ -457,6 +457,132 @@ test('/api/events answers 503 when the IMAP watch cannot start, so the browser k
   }
 });
 
+test('/api/events ends the stream when the IMAP watch is lost, so the browser polls again', async () => {
+  let loseWatch: (() => void) | undefined;
+  const imap = {
+    connect: async () => {},
+    login: async () => {},
+    select: async () => ({ exists: 0, uidNext: 1 }),
+    idle: async (_onEvent: unknown, onClose: () => void) => { loseWatch = onClose; return { stop: async () => {} }; },
+    logout: async () => {},
+    close: () => {},
+  } as unknown as ImapClient;
+  const { runtime } = makeTestRuntime({
+    authenticateLogin: async () => ({ tenantId: 'acme', domain: 'acme.example', userId: 'alice', actorId: 'alice', role: 'user' }),
+    mailClients: { createImapClient: () => imap, createSmtpClient: () => { throw new Error('unused'); } },
+  });
+  await startServer(runtime);
+  try {
+    const login = await requestJson(runtime, '/api/session/login', {
+      method: 'POST', body: { email: 'alice@acme.example', password: 'test-only-password', rememberMe: false },
+    });
+    const cookie = firstSetCookie(login.headers).split(';', 1)[0];
+    const address = serverAddress(runtime);
+    const statusCode = await new Promise<number | undefined>((resolve, reject) => {
+      const handle = request({ host: address.address, port: address.port, path: '/api/events', headers: { cookie } }, (response) => {
+        response.once('data', () => loseWatch?.());
+        response.on('end', () => resolve(response.statusCode));
+      });
+      handle.on('error', reject);
+      handle.end();
+    });
+    assert.equal(statusCode, 200);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    assert.equal(runtime.mailEventStreams.size(), 0);
+  } finally {
+    await stopServer(runtime);
+  }
+});
+
+for (const heldStep of ['connect', 'idle'] as const) {
+  for (const ending of ['logout', 'session replacement'] as const) {
+    test(`/api/events does not open after a ${ending} during the IMAP ${heldStep} step`, async () => {
+      const calls: string[] = [];
+      let release = () => {};
+      let reachHeldStep = () => {};
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const reached = new Promise<void>((resolve) => { reachHeldStep = resolve; });
+      const step = async (name: string) => {
+        calls.push(name);
+        if (name === heldStep) { reachHeldStep(); await held; }
+      };
+      const imap = {
+        connect: () => step('connect'),
+        login: () => step('login'),
+        select: async () => ({ exists: 0, uidNext: 1 }),
+        idle: async (onEvent: (event: { kind: 'exists'; sequence: number }) => void) => {
+          await step('idle');
+          onEvent({ kind: 'exists', sequence: 1 });
+          return { stop: async () => {} };
+        },
+        logout: async () => {},
+        close: () => { calls.push('close'); },
+      } as unknown as ImapClient;
+      const { runtime } = makeTestRuntime({
+        authenticateLogin: async () => ({ tenantId: 'acme', domain: 'acme.example', userId: 'alice', actorId: 'alice', role: 'user' }),
+        mailClients: { createImapClient: () => imap, createSmtpClient: () => { throw new Error('unused'); } },
+      });
+      await startServer(runtime);
+      try {
+        const credentials = { email: 'alice@acme.example', password: 'test-only-password', rememberMe: false };
+        const login = await requestJson(runtime, '/api/session/login', { method: 'POST', body: credentials });
+        const cookie = firstSetCookie(login.headers).split(';', 1)[0];
+        const events = requestJson(runtime, '/api/events', { headers: { cookie } });
+        await reached;
+
+        const ended = ending === 'logout'
+          ? await requestJson(runtime, '/api/session/logout', { method: 'POST', headers: { cookie, 'x-csrf-token': csrfToken(login) } })
+          : await requestJson(runtime, '/api/session/login', { method: 'POST', headers: { cookie }, body: credentials });
+        assert.equal(ended.statusCode, 200);
+
+        // The answer comes while the IMAP step is still held: the startup is cancelled, not awaited.
+        const response = await events;
+        assert.equal(response.statusCode, 503);
+        assert.equal(response.headers['set-cookie'], undefined);
+        assert.ok(calls.includes('close'));
+
+        release();
+        await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+        assert.equal(runtime.mailEventStreams.size(), 0);
+        assert.equal(calls.includes('login'), heldStep === 'idle');
+        assert.equal(calls.at(-1), 'close');
+      } finally {
+        release();
+        await stopServer(runtime);
+      }
+    });
+  }
+}
+
+test('/api/events does not open when the session becomes inactive during startup', async () => {
+  let loginCalls = 0;
+  const { runtime } = makeTestRuntime({
+    authenticateLogin: async () => ({ tenantId: 'acme', domain: 'acme.example', userId: 'alice', actorId: 'alice', role: 'user' }),
+    mailClients: {
+      createImapClient: () => ({
+        // Removes the session without a logout request, as an expiry does.
+        connect: async () => { runtime.webSecurity.sessions.invalidateUserSessions({ tenantId: 'acme', userId: 'alice' }); },
+        login: async () => { loginCalls += 1; },
+        close: () => {},
+      } as unknown as ImapClient),
+      createSmtpClient: () => { throw new Error('unused'); },
+    },
+  });
+  await startServer(runtime);
+  try {
+    const login = await requestJson(runtime, '/api/session/login', {
+      method: 'POST', body: { email: 'alice@acme.example', password: 'test-only-password', rememberMe: false },
+    });
+    const cookie = firstSetCookie(login.headers).split(';', 1)[0];
+    const response = await requestJson(runtime, '/api/events', { headers: { cookie } });
+    assert.equal(response.statusCode, 503);
+    assert.equal(loginCalls, 0);
+    assert.equal(runtime.mailEventStreams.size(), 0);
+  } finally {
+    await stopServer(runtime);
+  }
+});
+
 test('fixture login is explicit and production defaults remain fail-closed', async () => {
   const production = createFixtureLoginAuthenticator({});
   assert.equal(await production({ email: 'alice@acme.example', password: 'anything', rememberMe: false }), null);

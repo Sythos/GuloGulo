@@ -94,7 +94,7 @@ export interface RuntimeServer {
   sessionMailAddress: Map<string, string>;
   /** Cached result of the lazy IMAP IDLE capability probe, per active session. Computed once on first `/api/mail/idle-status` read; cleared alongside `sessionMailAddress`/`webSecurity.mailCredentials` on logout. */
   imapIdleAvailability: Map<string, boolean>;
-  /** Open `/api/events` streams per session. Logout and session replacement close them. */
+  /** Starting and open `/api/events` streams per session. Logout and session replacement close them. */
   mailEventStreams: MailEventRegistry;
   davStore: DavStore | undefined;
   /** Socket peer addresses allowed to tell us the client's protocol and address (`X-Forwarded-Proto`/`X-Forwarded-For`). */
@@ -1746,22 +1746,31 @@ export function createRuntimeServer({
         error: { code: 'EVENTS_UNAVAILABLE', message: 'Live updates are not available.' },
       }));
       if (mailAddress === undefined || password === null) { unavailable(); return; }
+      const sessionId = session.sessionId;
+      // The stream is registered before it starts, so logout, session replacement and shutdown also cancel the startup.
+      const controller = new AbortController();
+      const stream = { close: () => controller.abort() };
+      runtime.mailEventStreams.add(sessionId, stream);
+      response.on('close', () => {
+        runtime.mailEventStreams.remove(sessionId, stream);
+        stream.close();
+      });
       try {
-        const stream = await openMailEventStream({
+        await openMailEventStream({
           response,
           createImapClient: mailRouteClients.createImapClient,
           mailAddress,
           password,
+          signal: controller.signal,
+          isActive: () => runtime.webSecurity.sessions.getActiveSession(sessionId) !== null
+            && !response.destroyed && !runtime.state.shuttingDown,
           logger: scopedLogger,
         });
-        const sessionId = session.sessionId;
-        if (response.destroyed) { stream.close(); return; }
         completed = true;
-        runtime.mailEventStreams.add(sessionId, stream);
-        response.on('close', () => runtime.mailEventStreams.remove(sessionId, stream));
         runtime.metrics.recordRequest({ method, route, statusCode: 200, durationMs: elapsedMilliseconds(startedAt) });
         scopedLogger.info('request_completed', { method, route, status_code: 200, result: 'success' });
       } catch (error) {
+        runtime.mailEventStreams.remove(sessionId, stream);
         scopedLogger.warn('mail_event_stream_failed', { error: { name: error instanceof Error ? error.name : 'Error' } });
         unavailable();
       }
