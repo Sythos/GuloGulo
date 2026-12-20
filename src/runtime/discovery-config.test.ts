@@ -8,16 +8,19 @@ import { PassThrough } from 'node:stream';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 
+import type { EnabledLdapIdentityClient } from '../integrations/types.ts';
+import type { PlatformAdapter } from '../platform/contract/platform-adapter.ts';
 import { loadConfig } from './config.js';
 import { resolveDiscoveryFromConfig } from './discovery-config.ts';
 import { createLogger } from './logger.js';
+import { createProvisionedLoginAuthenticator } from './login.js';
 import { startServer, stopServer } from './server.js';
 import { createProductionRuntimeServer } from './wiring.ts';
 
 // The standard configuration fixture: only environment variables, no direct
 // `discoveryContract` injection anywhere in this file.
 const STANDARD_ENVIRONMENT = {
-  GULOGULO_TENANT_ID: 'acme',
+  GULOGULO_TENANT_ID: 'acme.example',
   GULOGULO_TENANT_DOMAIN: 'acme.example',
   GULOGULO_TENANT_MAIL_HOST: 'mail.acme.example',
   GULOGULO_MAIL_IMAPS_PORT: '1993',
@@ -29,6 +32,25 @@ function configFor(environment: Record<string, string>) {
   return loadConfig(environment, { readFile: () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } });
 }
 
+// Only the identity source is synthetic: the real authenticator derives the session tenant.
+function identityAdapter(): PlatformAdapter {
+  const client: EnabledLdapIdentityClient = {
+    enabled: true,
+    lookupUser: async () => null,
+    authenticate: async ({ password } = {}) => password === 'synthetic-password',
+    healthCheck: async () => ({ status: 'ok' }),
+    close: async () => {},
+  };
+  return {
+    platformKind: 'standalone',
+    loadConfig: async () => ({}),
+    createIdentityClient: async () => client,
+    createDataStore: async () => { throw new Error('not exercised by this test'); },
+    createDavStore: async () => { throw new Error('not exercised by this test'); },
+    createSessionStore: async () => new Map(),
+  };
+}
+
 function startRuntime(environment: Record<string, string>) {
   const loaded = configFor(environment);
   // Keep the loaded `tenant` and `mail` sections; only the listen port is replaced so the test can bind port 0.
@@ -36,12 +58,11 @@ function startRuntime(environment: Record<string, string>) {
     { host: '127.0.0.1', port: 0, serviceName: 'gulogulo-test', environment: 'test', shutdownTimeoutMs: 1_000 },
     { tenant: { value: loaded.tenant }, mail: { value: loaded.mail } },
   );
+  const logger = createLogger({ output: new PassThrough(), errorOutput: new PassThrough() });
   const runtime = createProductionRuntimeServer({
     config,
-    logger: createLogger({ output: new PassThrough(), errorOutput: new PassThrough() }),
-    authenticateLogin: async ({ email, password }) => (
-      password === 'synthetic-password' ? { tenantId: email.startsWith('eve@') ? 'other' : 'acme', domain: email.split('@')[1]!, userId: email.split('@')[0]!, actorId: email.split('@')[0]!, role: 'user' } : null
-    ),
+    logger,
+    authenticateLogin: createProvisionedLoginAuthenticator({ adapter: identityAdapter(), logger }),
   });
   return runtime;
 }
@@ -68,7 +89,7 @@ async function loginCookie(runtime: ReturnType<typeof startRuntime>, email: stri
   assert.equal(response.statusCode, 200);
   const cookies = response.headers['set-cookie'];
   assert.ok(Array.isArray(cookies) && cookies.length > 0);
-  return String(cookies[0]).split(';', 1)[0]!;
+  return String(cookies[0]).split(';', 1)[0];
 }
 
 test('standard configuration serves /api/discovery and the well-known paths without an injected contract', async () => {
@@ -81,9 +102,9 @@ test('standard configuration serves /api/discovery and the well-known paths with
     const document = (JSON.parse(api.raw) as { data: { domain: string; services: { name: string; host: string; port: number; tlsMode: string }[] } }).data;
     assert.equal(document.domain, 'acme.example');
     const byName = Object.fromEntries(document.services.map((service) => [service.name, service]));
-    assert.deepEqual([byName.imap!.host, byName.imap!.port, byName.imap!.tlsMode], ['mail.acme.example', 1993, 'implicit']);
-    assert.deepEqual([byName.smtp!.host, byName.smtp!.port, byName.smtp!.tlsMode], ['mail.acme.example', 465, 'implicit']);
-    assert.deepEqual([byName.caldav!.host, byName.caldav!.port], ['acme.example', 443]);
+    assert.deepEqual([byName.imap.host, byName.imap.port, byName.imap.tlsMode], ['mail.acme.example', 1993, 'implicit']);
+    assert.deepEqual([byName.smtp.host, byName.smtp.port, byName.smtp.tlsMode], ['mail.acme.example', 465, 'implicit']);
+    assert.deepEqual([byName.caldav.host, byName.caldav.port], ['acme.example', 443]);
     assert.equal(byName.pop3s, undefined);
 
     for (const path of ['/.well-known/gulogulo/discovery.json', '/.well-known/autoconfig/mail/config-v1.1.xml']) {
@@ -133,19 +154,28 @@ test('a partial or invalid tenant section fails with a clear configuration error
   assert.throws(() => configFor({ ...STANDARD_ENVIRONMENT, GULOGULO_TENANT_PUBLIC_ORIGIN: 'http://acme.example' }), /https/u);
 });
 
+test('the tenant id must match the tenant identifier that sign-in derives from the email domain', () => {
+  assert.throws(
+    () => resolveDiscoveryFromConfig(configFor({ ...STANDARD_ENVIRONMENT, GULOGULO_TENANT_ID: 'acme' })),
+    /Invalid configuration: tenant\.id must be the tenant domain/u,
+  );
+  const resolved = resolveDiscoveryFromConfig(configFor({ ...STANDARD_ENVIRONMENT, GULOGULO_TENANT_DOMAIN: 'Acme.Example' }));
+  assert.equal(resolved?.discoveryTenantId, 'acme.example');
+});
+
 test('invalid endpoints are rejected when the contract is derived', () => {
-  const base = { GULOGULO_TENANT_ID: 'acme', GULOGULO_TENANT_DOMAIN: 'acme.example' };
+  const base = { GULOGULO_TENANT_ID: 'acme.example', GULOGULO_TENANT_DOMAIN: 'acme.example' };
   // Origin host must match the tenant domain.
   assert.throws(() => resolveDiscoveryFromConfig(configFor({ ...base, GULOGULO_TENANT_PUBLIC_ORIGIN: 'https://other.example' })), /Invalid configuration: tenant discovery contract is invalid.*tenant domain/u);
   // Private or reserved mail hosts are never published.
   assert.throws(() => resolveDiscoveryFromConfig(configFor({ ...base, GULOGULO_TENANT_MAIL_HOST: 'mail.localhost' })), /private or reserved/u);
-  assert.throws(() => resolveDiscoveryFromConfig(configFor({ ...base, GULOGULO_TENANT_DOMAIN: 'acme.localhost' })), /private or reserved|invalid/u);
+  assert.throws(() => resolveDiscoveryFromConfig(configFor({ ...base, GULOGULO_TENANT_ID: 'acme.localhost', GULOGULO_TENANT_DOMAIN: 'acme.localhost' })), /private or reserved|invalid/u);
 });
 
 test('the derived contract keeps pop3s off by default and follows the mail settings', () => {
-  const resolved = resolveDiscoveryFromConfig(configFor({ GULOGULO_TENANT_ID: 'acme', GULOGULO_TENANT_DOMAIN: 'acme.example', GULOGULO_MAIL_POP3S_ENABLED: 'true' }));
+  const resolved = resolveDiscoveryFromConfig(configFor({ GULOGULO_TENANT_ID: 'acme.example', GULOGULO_TENANT_DOMAIN: 'acme.example', GULOGULO_MAIL_POP3S_ENABLED: 'true' }));
   assert.ok(resolved !== undefined);
-  assert.equal(resolved.discoveryTenantId, 'acme');
+  assert.equal(resolved.discoveryTenantId, 'acme.example');
   assert.equal(resolved.discoveryContract.services.pop3s.enabled, true);
   assert.equal(resolved.discoveryContract.services.imap.host, 'acme.example');
   assert.equal(resolved.discoveryContract.services.smtp.tlsMode, 'starttls');

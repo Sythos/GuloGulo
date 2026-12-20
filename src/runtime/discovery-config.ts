@@ -52,6 +52,11 @@ export function resolveDiscoveryFromConfig(config: DiscoveryConfigurationInput |
   if (id === null || domain === null) {
     throw discoveryConfigError('tenant.id and tenant.domain are both required to publish discovery');
   }
+  // `createProvisionedLoginAuthenticator()` uses the lowercase email domain as the session tenant id.
+  // With any other id, no production user can read `/api/discovery`.
+  if (id !== domain.toLowerCase()) {
+    throw discoveryConfigError('tenant.id must be the tenant domain in lowercase, because sign-in uses the email domain as the tenant identifier');
+  }
 
   const mail = config?.mail ?? {};
   const origin = tenant?.publicOrigin ?? `https://${domain}`;
