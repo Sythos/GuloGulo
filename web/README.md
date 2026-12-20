@@ -60,8 +60,10 @@ and rebuilt in CI and in the OCI image; it must never be edited by hand.
   `https:` or `cid:` URL. The API remains responsible for authorization,
   content disposition, malware scanning, and download expiry.
 - Calendar and Contacts are read-only API views. Their automatic CalDAV and
-  CardDAV checks use same-origin discovery endpoints, show an explicit manual
-  configuration fallback, and never connect directly to DAV storage.
+  CardDAV checks read the one same-origin `/api/discovery` response, report
+  available, unavailable, invalid, and failed states, keep the manual
+  configuration help visible after a failed check, and never connect directly
+  to DAV storage.
 - `calendar.changed` and `contacts.changed` SSE events carry metadata only; the
   corresponding view refreshes through the protected API after authorization.
 
