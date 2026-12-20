@@ -417,9 +417,9 @@ export function createInMemoryRecoveryManager({ clock }: { clock: () => number }
 /**
  * Default runtime gate: in-memory TOTP and recovery-code stores under an
  * ephemeral secret key, so enrolled factors do not survive a restart. WebAuthn
- * needs a `credentialVerifier` (CBOR/COSE) that this repository does not ship,
- * so it is only active when a manager is injected; a `required` WebAuthn
- * policy without one fails closed at login.
+ * is only active when a manager is injected (`createProductionRuntimeServer`
+ * builds it in `webauthn.ts`); a `required` WebAuthn policy without one fails
+ * closed at login.
  */
 export function createDefaultMfaGate({ config, clock, webauthn }: { config: unknown; clock?: () => Date; webauthn?: MfaWebAuthnManager }): MfaGate {
   const policy = mfaPolicyFromConfig(config);
