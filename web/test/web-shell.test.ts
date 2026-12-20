@@ -31,7 +31,10 @@ type AppModule = {
   readonly readRecoveryOptions: (challenge: unknown) => { totpOutstanding: boolean; recoverable: boolean; recoveryOnly: boolean };
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
   readonly createEventStream: (options: Record<string, unknown>) => { close: () => void };
-  readonly createWebApplication: (documentRef: unknown, windowRef: unknown, injected: Record<string, unknown>) => { start: () => Promise<unknown> };
+  readonly createWebApplication: (documentRef: unknown, windowRef: unknown, injected: Record<string, unknown>) => {
+    readonly state: { messages: unknown[] };
+    readonly start: () => Promise<{ showLogin: (options?: Record<string, unknown>) => void }>;
+  };
 };
 
 const webDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -422,6 +425,83 @@ FakeEventSource.instances[0].emit('calendar.changed', '{"eventType":"calendar.ch
 assert.deepEqual(calendarMetadata, { eventType: 'calendar.changed', resourceId: 'cal-1' });
 eventStream.close();
 assert.equal(FakeEventSource.instances[0].closed, true);
+
+// Mail refresh must continue until the browser event stream works, even when
+// the IMAP probe reports IDLE support (the server probe alone proves nothing
+// about the /api/events path).
+{
+  const folderRequests: string[] = [];
+  let inboxMessages = [{ id: 'm1' }];
+  const refreshApi = {
+    setCsrfToken: () => undefined,
+    request: async (path: string) => {
+      if (path === '/session') return { authenticated: true, csrfToken, user: { email: 'alice@acme.example' } };
+      if (path === '/mail/idle-status') return { imapIdleAvailable: true };
+      if (path.startsWith('/mail/folders/')) { folderRequests.push(path); return { messages: inboxMessages }; }
+      return {};
+    },
+  };
+  let nextTimer = 1;
+  const activeTimers = new Set<number>();
+  const refreshWindow = {
+    EventSource: FakeEventSource,
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    setInterval: () => { const id = nextTimer++; activeTimers.add(id); return id; },
+    clearInterval: (id: number) => { activeTimers.delete(id); },
+  };
+  const refreshDocument = { body: { dataset: {} as Record<string, string> }, querySelector: () => null, querySelectorAll: () => [] };
+  const settle = () => new Promise((resolveSettle) => setTimeout(resolveSettle, 0));
+  const currentStream = () => FakeEventSource.instances[FakeEventSource.instances.length - 1];
+
+  const application = app.createWebApplication(refreshDocument, refreshWindow, { api: refreshApi });
+  const controls = await application.start();
+  await settle();
+
+  // IDLE-capable backend, event endpoint missing: the stream never opens, so polling continues.
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+
+  // A working stream stops polling; a lost connection restores it; reconnect stops it again.
+  currentStream().emit('open', '');
+  assert.equal(activeTimers.size, 0);
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('open', '');
+  assert.equal(activeTimers.size, 0);
+
+  // A new message reaches the list without a manual refresh.
+  const requestsBefore = folderRequests.length;
+  inboxMessages = [{ id: 'm1' }, { id: 'm2' }];
+  currentStream().emit('mail.new', '{"eventType":"mail.new","mailbox":"INBOX","sequence":2}');
+  await settle();
+  assert.equal(folderRequests.length, requestsBefore + 1);
+  assert.equal(application.state.messages.length, 2);
+
+  // Logout closes the stream and the timer. A late event does not start a timer.
+  const firstStream = currentStream();
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+  controls.showLogin({ focus: false });
+  assert.equal(firstStream.closed, true);
+  assert.equal(activeTimers.size, 0);
+  firstStream.emit('open', '');
+  firstStream.emit('error', '');
+  assert.equal(activeTimers.size, 0);
+
+  // Repeated sign-in opens one new stream and keeps at most one timer.
+  const streamsBefore = FakeEventSource.instances.length;
+  await application.start();
+  await settle();
+  assert.equal(FakeEventSource.instances.length, streamsBefore + 1);
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('open', '');
+  assert.equal(activeTimers.size, 0);
+  controls.showLogin({ focus: false });
+  assert.equal(activeTimers.size, 0);
+}
 
 const html = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 const css = await readFile(resolve(webDirectory, 'styles.css'), 'utf8');
