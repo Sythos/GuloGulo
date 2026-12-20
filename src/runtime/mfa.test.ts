@@ -466,7 +466,7 @@ function faultyRecoveryStore(file: string) {
         if (fault.active) throw new Error('synthetic write fault');
         return recoveryFactorCodec.encode(record);
       },
-      decode: recoveryFactorCodec.decode,
+      decode: (value: unknown) => recoveryFactorCodec.decode(value),
     },
   });
   return { fault, store };
