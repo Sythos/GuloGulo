@@ -29,6 +29,7 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 const DEFAULT_PATCH_STATUS_FILE = '/var/lib/gulogulo/patch/status.json';
 
 const HOSTNAME_PATTERN = /^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$/;
+const TENANT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const SAFE_BUILD_DIGEST_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,127}$/;
@@ -54,6 +55,7 @@ const TOP_LEVEL_KEYS = new Set([
   'controlPanel',
   'cpanel',
   'plesk',
+  'tenant',
   'mail',
   'webAuth',
   'retention',
@@ -115,6 +117,7 @@ const SECTION_KEYS = Object.freeze({
     'apiKeySecretRef',
     'timeoutMs',
   ]),
+  tenant: new Set(['id', 'domain', 'publicOrigin', 'mailHost']),
   mail: new Set([
     'imapIdle',
     'pop3sEnabled',
@@ -234,6 +237,12 @@ const ENVIRONMENT_VARIABLES = Object.freeze({
     maxMessagesPerUserPerMinute: ['GULOGULO_MAIL_MAX_MESSAGES_PER_USER_PER_MINUTE', 'MAIL_MAX_MESSAGES_PER_USER_PER_MINUTE'],
     queueMaxAttempts: ['GULOGULO_MAIL_QUEUE_MAX_ATTEMPTS', 'MAIL_QUEUE_MAX_ATTEMPTS'],
     queueRetryBaseMs: ['GULOGULO_MAIL_QUEUE_RETRY_BASE_MS', 'MAIL_QUEUE_RETRY_BASE_MS'],
+  },
+  tenant: {
+    id: ['GULOGULO_TENANT_ID', 'TENANT_ID'],
+    domain: ['GULOGULO_TENANT_DOMAIN', 'TENANT_DOMAIN'],
+    publicOrigin: ['GULOGULO_TENANT_PUBLIC_ORIGIN', 'TENANT_PUBLIC_ORIGIN'],
+    mailHost: ['GULOGULO_TENANT_MAIL_HOST', 'TENANT_MAIL_HOST'],
   },
   webAuth: {
     totp: ['GULOGULO_WEB_AUTH_TOTP', 'WEB_AUTH_TOTP'],
@@ -548,6 +557,7 @@ function buildConfiguration(fileConfiguration: ConfigurationObject, environment:
   const controlPanelFile = readSection(fileConfiguration, 'controlPanel');
   const cpanelFile = readSection(fileConfiguration, 'cpanel');
   const pleskFile = readSection(fileConfiguration, 'plesk');
+  const tenantFile = readSection(fileConfiguration, 'tenant');
   const mailFile = readSection(fileConfiguration, 'mail');
   const webAuthFile = readSection(fileConfiguration, 'webAuth');
   const retentionFile = readSection(fileConfiguration, 'retention');
@@ -653,6 +663,12 @@ function buildConfiguration(fileConfiguration: ConfigurationObject, environment:
       queueMaxAttempts: readInteger(mailFile.queueMaxAttempts ?? 5, 'mail.queueMaxAttempts', 1, 100),
       queueRetryBaseMs: readInteger(mailFile.queueRetryBaseMs ?? 60_000, 'mail.queueRetryBaseMs', 1_000, 86_400_000),
     },
+    tenant: {
+      id: tenantFile.id === undefined ? null : readString(tenantFile.id, 'tenant.id', TENANT_ID_PATTERN),
+      domain: tenantFile.domain === undefined ? null : readString(tenantFile.domain, 'tenant.domain', HOSTNAME_PATTERN),
+      publicOrigin: tenantFile.publicOrigin === undefined ? null : readHttpsUrl(tenantFile.publicOrigin, 'tenant.publicOrigin'),
+      mailHost: tenantFile.mailHost === undefined ? null : readString(tenantFile.mailHost, 'tenant.mailHost', HOSTNAME_PATTERN),
+    },
     webAuth: {
       totp: readEnum(webAuthFile.totp ?? 'optional', 'webAuth.totp', ['disabled', 'optional', 'required']),
       webauthn: readEnum(webAuthFile.webauthn ?? 'optional', 'webAuth.webauthn', ['disabled', 'optional', 'required']),
@@ -708,6 +724,7 @@ function buildConfiguration(fileConfiguration: ConfigurationObject, environment:
     ['controlPanel', config.controlPanel, ENVIRONMENT_VARIABLES.controlPanel],
     ['cpanel', config.cpanel, ENVIRONMENT_VARIABLES.cpanel],
     ['plesk', config.plesk, ENVIRONMENT_VARIABLES.plesk],
+    ['tenant', config.tenant, ENVIRONMENT_VARIABLES.tenant],
     ['mail', config.mail, ENVIRONMENT_VARIABLES.mail],
     ['webAuth', config.webAuth, ENVIRONMENT_VARIABLES.webAuth],
     ['retention', config.retention, ENVIRONMENT_VARIABLES.retention],
@@ -811,6 +828,15 @@ function buildConfiguration(fileConfiguration: ConfigurationObject, environment:
       applyEnvironmentValue(target, 'maxMessagesPerUserPerMinute', environment, variables.maxMessagesPerUserPerMinute, (value, name) => readEnvironmentInteger(value, name, 1, 100_000));
       applyEnvironmentValue(target, 'queueMaxAttempts', environment, variables.queueMaxAttempts, (value, name) => readEnvironmentInteger(value, name, 1, 100));
       applyEnvironmentValue(target, 'queueRetryBaseMs', environment, variables.queueRetryBaseMs, (value, name) => readEnvironmentInteger(value, name, 1_000, 86_400_000));
+      continue;
+    }
+
+    if (sectionName === 'tenant') {
+      const optional = (parse: (value: unknown, name: string) => string) => (value: unknown, name: string) => value === '' ? null : parse(value, name);
+      applyEnvironmentValue(target, 'id', environment, variables.id, optional((value, name) => readEnvironmentString(value, name, TENANT_ID_PATTERN)));
+      applyEnvironmentValue(target, 'domain', environment, variables.domain, optional((value, name) => readEnvironmentString(value, name, HOSTNAME_PATTERN)));
+      applyEnvironmentValue(target, 'publicOrigin', environment, variables.publicOrigin, optional(readHttpsUrl));
+      applyEnvironmentValue(target, 'mailHost', environment, variables.mailHost, optional((value, name) => readEnvironmentString(value, name, HOSTNAME_PATTERN)));
       continue;
     }
 
