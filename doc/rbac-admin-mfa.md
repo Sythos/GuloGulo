@@ -163,6 +163,7 @@ Settings (environment):
 | `GULOGULO_WEBAUTHN_ORIGINS` | Comma-separated HTTPS origins of the web application. Turns WebAuthn on. |
 | `GULOGULO_WEBAUTHN_RP_ID` | Relying-party ID. Default: host of the first origin. |
 | `GULOGULO_WEBAUTHN_STORE_PATH` | Persistent, writable file. Default: `/var/lib/gulogulo/mfa/webauthn-credentials.json`. |
+| `GULOGULO_RECOVERY_STORE_PATH` | Persistent, writable file for recovery-code digests. Used when WebAuthn is on. Default: `/var/lib/gulogulo/mfa/recovery-codes.json`. |
 | `GULOGULO_WEBAUTHN_REQUIRE_UV` | `true` demands user verification. Default: `false`. |
 
 Start-up validates these settings. With `webAuth.webauthn: required`, a missing
