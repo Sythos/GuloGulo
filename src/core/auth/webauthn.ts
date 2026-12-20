@@ -317,6 +317,7 @@ export function createWebAuthnManager({
       pubKeyCredParams: WEBAUTHN_DEFAULT_ALGORITHMS,
       timeout: challengeTtlMs,
       attestation: 'none',
+      authenticatorSelection: Object.freeze({ userVerification: requireUserVerification ? 'required' : 'preferred' }),
     });
   }
 

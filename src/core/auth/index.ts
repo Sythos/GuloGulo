@@ -55,3 +55,11 @@ export {
   createRecoveryCodeManager,
   generateRecoveryCode,
 } from './recovery-codes.ts';
+
+export {
+  FactorStoreError,
+  createDurableFactorStore,
+  recoveryFactorCodec,
+  totpFactorCodec,
+} from './durable-factor-store.ts';
+export type { FactorStore } from './durable-factor-store.ts';

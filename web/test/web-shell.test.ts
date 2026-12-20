@@ -28,8 +28,13 @@ type AppModule = {
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
   readonly readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => 'available' | 'unavailable' | 'invalid';
+  readonly readRecoveryOptions: (challenge: unknown) => { totpOutstanding: boolean; recoverable: boolean; recoveryOnly: boolean };
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
   readonly createEventStream: (options: Record<string, unknown>) => { close: () => void };
+  readonly createWebApplication: (documentRef: unknown, windowRef: unknown, injected: Record<string, unknown>) => {
+    readonly state: { messages: unknown[] };
+    readonly start: () => Promise<{ showLogin: (options?: Record<string, unknown>) => void }>;
+  };
 };
 
 const webDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -297,6 +302,16 @@ for (const invalidPayload of [null, [], 'text', 7, {}, { services: 'caldav' }, {
   assert.equal(app.readDiscoveryService(invalidPayload, 'caldav'), 'invalid');
 }
 
+const key = (enrolled: boolean, satisfied = false) => ({ type: 'webauthn', required: true, enrolled, satisfied });
+const authenticator = (enrolled: boolean, satisfied = false) => ({ type: 'totp', required: true, enrolled, satisfied });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(false)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true), key(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true, true), key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: false, factors: [key(true)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions(null), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+
 const defaultHtml = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 assert.match(defaultHtml, /data-caldav-discovery-path="\/discovery"/);
 assert.match(defaultHtml, /data-carddav-discovery-path="\/discovery"/);
@@ -317,6 +332,62 @@ const discoveryApi = app.createApiClient({
 });
 await assert.rejects(() => discoveryApi.request(config.caldavDiscoveryPath), { status: 503 });
 assert.deepEqual(discoveryCalls, ['/api/discovery']);
+
+// DOM test: click both discovery controls and check the states and the manual configuration help.
+class FakeButton {
+  disabled = false;
+  dataset: Record<string, string> = {};
+  textContent = '';
+  readonly listeners = new Map<string, () => void>();
+  addEventListener(name: string, listener: () => void): void { this.listeners.set(name, listener); }
+  click(): void { this.listeners.get('click')?.(); }
+}
+(globalThis as Record<string, unknown>).HTMLButtonElement = FakeButton;
+
+type DiscoveryScenario = { readonly label: string; readonly respond: (service: 'caldav' | 'carddav') => Promise<unknown>; readonly state: string; readonly text: RegExp };
+const discoveryScenarios: readonly DiscoveryScenario[] = [
+  { label: 'supported', respond: async (service) => ({ domain: 'gulogulo.test', services: [{ name: service, host: 'dav.gulogulo.test', port: 443 }] }), state: 'ready', text: /discovery is available\./ },
+  { label: 'missing service', respond: async () => ({ services: [{ name: 'imap', host: 'mail.gulogulo.test', port: 993 }] }), state: 'error', text: /the server does not offer/ },
+  { label: 'invalid response', respond: async () => ({ available: true }), state: 'error', text: /invalid response/ },
+  { label: 'unavailable backend', respond: async () => { throw Object.assign(new Error('unavailable'), { status: 503 }); }, state: 'error', text: /unavailable right now/ },
+];
+for (const view of ['calendar', 'contacts'] as const) {
+  const service = view === 'calendar' ? 'caldav' : 'carddav';
+  for (const scenario of discoveryScenarios) {
+    const label = `${view} ${scenario.label}`;
+    const elements: Record<string, FakeButton> = {};
+    for (const id of ['discovery-status', 'manual-status', 'discovery-button']) elements[`#${view}-${id}`] = new FakeButton();
+    const manual = elements[`#${view}-manual-status`];
+    manual.dataset.configState = 'not-connected';
+    manual.textContent = 'Manual configuration fallback is not connected in this browser shell.';
+    const requested: string[] = [];
+    const domApplication = app.createWebApplication(
+      { body: { dataset: {} }, querySelector: (selector: string) => elements[selector] ?? null, querySelectorAll: () => [] },
+      { fetch: async () => { throw new TypeError('offline'); }, Intl },
+      {
+        api: {
+          request: async (path: string) => {
+            requested.push(path);
+            if (path !== '/discovery') throw Object.assign(new Error('no session'), { status: 401 });
+            return scenario.respond(service);
+          },
+        },
+      },
+    );
+    await domApplication.start();
+    const button = elements[`#${view}-discovery-button`];
+    button.click();
+    assert.equal(button.disabled, true, `${label}: the control is disabled during the check`);
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(requested.filter((path) => path !== '/session'), ['/discovery'], `${label}: one request to the server discovery path`);
+    assert.equal(button.disabled, false, `${label}: the control is enabled again`);
+    const status = elements[`#${view}-discovery-status`];
+    assert.equal(status.dataset.state, scenario.state, `${label}: status state`);
+    assert.match(status.textContent, scenario.text, `${label}: status text`);
+    assert.equal(manual.dataset.configState, 'manual-fallback', `${label}: manual configuration help is shown`);
+    assert.match(manual.textContent, /Manual configuration remains/, `${label}: manual configuration help text`);
+  }
+}
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -354,6 +425,83 @@ FakeEventSource.instances[0].emit('calendar.changed', '{"eventType":"calendar.ch
 assert.deepEqual(calendarMetadata, { eventType: 'calendar.changed', resourceId: 'cal-1' });
 eventStream.close();
 assert.equal(FakeEventSource.instances[0].closed, true);
+
+// Mail refresh must continue until the browser event stream works, even when
+// the IMAP probe reports IDLE support (the server probe alone proves nothing
+// about the /api/events path).
+{
+  const folderRequests: string[] = [];
+  let inboxMessages = [{ id: 'm1' }];
+  const refreshApi = {
+    setCsrfToken: () => undefined,
+    request: async (path: string) => {
+      if (path === '/session') return { authenticated: true, csrfToken, user: { email: 'alice@acme.example' } };
+      if (path === '/mail/idle-status') return { imapIdleAvailable: true };
+      if (path.startsWith('/mail/folders/')) { folderRequests.push(path); return { messages: inboxMessages }; }
+      return {};
+    },
+  };
+  let nextTimer = 1;
+  const activeTimers = new Set<number>();
+  const refreshWindow = {
+    EventSource: FakeEventSource,
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    setInterval: () => { const id = nextTimer++; activeTimers.add(id); return id; },
+    clearInterval: (id: number) => { activeTimers.delete(id); },
+  };
+  const refreshDocument = { body: { dataset: {} as Record<string, string> }, querySelector: () => null, querySelectorAll: () => [] };
+  const settle = () => new Promise((resolveSettle) => setTimeout(resolveSettle, 0));
+  const currentStream = () => FakeEventSource.instances[FakeEventSource.instances.length - 1];
+
+  const application = app.createWebApplication(refreshDocument, refreshWindow, { api: refreshApi });
+  const controls = await application.start();
+  await settle();
+
+  // IDLE-capable backend, event endpoint missing: the stream never opens, so polling continues.
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+
+  // A working stream stops polling; a lost connection restores it; reconnect stops it again.
+  currentStream().emit('open', '');
+  assert.equal(activeTimers.size, 0);
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('open', '');
+  assert.equal(activeTimers.size, 0);
+
+  // A new message reaches the list without a manual refresh.
+  const requestsBefore = folderRequests.length;
+  inboxMessages = [{ id: 'm1' }, { id: 'm2' }];
+  currentStream().emit('mail.new', '{"eventType":"mail.new","mailbox":"INBOX","sequence":2}');
+  await settle();
+  assert.equal(folderRequests.length, requestsBefore + 1);
+  assert.equal(application.state.messages.length, 2);
+
+  // Logout closes the stream and the timer. A late event does not start a timer.
+  const firstStream = currentStream();
+  currentStream().emit('error', '');
+  assert.equal(activeTimers.size, 1);
+  controls.showLogin({ focus: false });
+  assert.equal(firstStream.closed, true);
+  assert.equal(activeTimers.size, 0);
+  firstStream.emit('open', '');
+  firstStream.emit('error', '');
+  assert.equal(activeTimers.size, 0);
+
+  // Repeated sign-in opens one new stream and keeps at most one timer.
+  const streamsBefore = FakeEventSource.instances.length;
+  await application.start();
+  await settle();
+  assert.equal(FakeEventSource.instances.length, streamsBefore + 1);
+  assert.equal(activeTimers.size, 1);
+  currentStream().emit('open', '');
+  assert.equal(activeTimers.size, 0);
+  controls.showLogin({ focus: false });
+  assert.equal(activeTimers.size, 0);
+}
 
 const html = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 const css = await readFile(resolve(webDirectory, 'styles.css'), 'utf8');

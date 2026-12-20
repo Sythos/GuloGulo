@@ -286,8 +286,8 @@ the checked contracts belongs in [INSTALL.md](INSTALL.md).
   from configuration, so Node checks a server certificate against the IP
   address and rejects a certificate issued to a DNS name;
 - [ ] reconnect and liveness handling for IMAP IDLE: when the socket closes,
-  `src/core/mail/imap-client.ts` only clears its socket, and
-  `src/core/mail/imap-idle-adapter.ts` gets no disconnect signal and does not
+  `src/core/mail/imap-client.ts` reports the loss, but
+  `src/core/mail/imap-idle-adapter.ts` does not use this signal and does not
   create a new client, so the watch stays open and delivers no event;
 - [ ] wire the SMTP queue adapter (`src/core/mail/smtp-queue-adapter.ts`) and
   its retry scheduling into the running server; today
@@ -306,10 +306,14 @@ the checked contracts belongs in [INSTALL.md](INSTALL.md).
   accepted and some are rejected, `src/core/mail/smtp-queue-adapter.ts` marks
   the whole queue entry `delivered` and keeps the rejected recipients only in
   the returned result, with no retry or bounce state for them;
-- [ ] wire the IMAP IDLE adapter (`src/core/mail/imap-idle-adapter.ts`) into
-  the running server so that a continuing watch delivers mailbox changes to
-  the event transport; today the server only runs the one-shot capability
-  probe (`src/core/mail/imap-idle-probe.ts`);
+- [x] authenticated `GET /api/events` stream (`src/runtime/mail-events.ts`):
+  one IMAP IDLE watch for each open stream, using the session's own mail login;
+  it sends `mail.new` metadata events and a heartbeat. It ends on logout, when
+  the IMAP connection is lost, or after 10 minutes. The browser
+  (`web/src/app.ts`) stops mail polling only while this stream is open and
+  starts polling again when it fails or closes. The stream does not use
+  the IDLE adapter (`src/core/mail/imap-idle-adapter.ts`) and does not support
+  `Last-Event-ID` replay or tenant-wide broadcast;
 - [x] persistent DAV backend: PostgreSQL-backed CalDAV/CardDAV storage
   (`src/core/dav/caldav/postgres-caldav-store.ts`,
   `src/core/dav/carddav/postgres-carddav-store.ts`,

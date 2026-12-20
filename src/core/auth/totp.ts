@@ -11,7 +11,7 @@ export interface TotpOptions {
   periodSeconds?: number; digits?: number; algorithm?: string; window?: number; maxFailures?: number; lockoutMs?: number;
   rateLimiter?: (request: { action: string; key: string; tenantId: string; userId: string; factorId: string }) => boolean | { allowed: boolean };
   authorizeRevocation?: (request: { actorId: string; actorRole: string; tenantId: string; userId: string; factorId: string }) => boolean;
-  audit?: (event: Readonly<Record<string, string | number | boolean>>) => void; factors?: Map<string, TotpRecord>;
+  audit?: (event: Readonly<Record<string, string | number | boolean>>) => void; factors?: FactorStore<TotpRecord>;
 }
 
 import {
@@ -21,6 +21,8 @@ import {
   randomBytes as nodeRandomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+
+import type { FactorStore } from './durable-factor-store.ts';
 
 export const TOTP_DEFAULT_PERIOD_SECONDS = 30;
 export const TOTP_DEFAULT_DIGITS = 6;
@@ -262,6 +264,8 @@ export function createTotpManager({
   }
   if (typeof authorizeRevocation !== 'function') throw authError('authorizeRevocation must be a function', 'INVALID_AUTHORIZER');
   const attempts = new Map<string, { failed: number; lockedUntil: number }>();
+  // A durable store makes each read-check-write sequence atomic across processes.
+  const locked = <R>(operation: () => R): R => (typeof factors.withLock === 'function' ? factors.withLock(operation) : operation());
 
   function assertScope(record: TotpRecord, tenantId: unknown, userId: unknown) {
     assertIdentityPart(tenantId, 'tenantId');
@@ -340,6 +344,7 @@ export function createTotpManager({
     attempts.delete(record.factorId);
     record.lastUsedCounter = matched.counter;
     record.lastUsedAt = now;
+    factors.set(record.factorId, record);
     auditEvent(audit, {
       eventType: 'auth.totp.verified',
       tenantId: record.tenantId,
@@ -414,6 +419,7 @@ export function createTotpManager({
     if (!result.verified) return Object.freeze({ confirmed: false, code: result.code, lockedUntil: 'lockedUntil' in result ? result.lockedUntil : undefined });
     record.status = 'active';
     record.confirmedAt = readTime(clock);
+    factors.set(id, record);
     auditEvent(audit, { eventType: 'auth.totp.confirmed', tenantId, userId, factorId: id, occurredAt: record.confirmedAt });
     return Object.freeze({ confirmed: true, factor: metadata(record) });
   }
@@ -449,6 +455,7 @@ export function createTotpManager({
     const now = readTime(clock);
     record.status = 'revoked';
     record.revokedAt = now;
+    factors.set(id, record);
     attempts.delete(id);
     auditEvent(audit, { eventType: 'auth.totp.revoked', tenantId, userId, factorId: id, actorId, actorRole, reason, occurredAt: now });
     return Object.freeze({ revoked: true, factor: metadata(record) });
@@ -463,10 +470,10 @@ export function createTotpManager({
   }
 
   return Object.freeze({
-    enroll,
-    confirmEnrollment,
-    verify,
-    revoke,
+    enroll: (request?: TotpIdentity) => locked(() => enroll(request)),
+    confirmEnrollment: (request?: TotpRequest) => locked(() => confirmEnrollment(request)),
+    verify: (request?: TotpRequest) => locked(() => verify(request)),
+    revoke: (request?: TotpRequest) => locked(() => revoke(request)),
     getFactor,
     listFactorMetadata,
     factors,

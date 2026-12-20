@@ -5,14 +5,22 @@
 import { createLocalMailClients } from '../platform/contract/platform-adapter.ts';
 import type { DavStore, MailClientFactories } from '../platform/contract/platform-adapter.ts';
 import { createProductionApiResources } from './api-resources.ts';
+import { loadConfig } from './config.js';
 import { resolveDiscoveryFromConfig } from './discovery-config.ts';
+import { createDefaultMfaGate } from './mfa.ts';
+import type { MfaWebAuthnManager } from './mfa.ts';
 import { createRuntimeServer } from './server.ts';
 import type { RuntimeServer, RuntimeServerOptions } from './server.ts';
+import { resolveProductionWebAuthn } from './webauthn.ts';
 
 export interface ProductionRuntimeOptions extends RuntimeServerOptions {
   /** Overrides the IMAP client factory (default: the local mail server from `createLocalMailClients`). Tests inject a fake. */
   createImapClient?: MailClientFactories['createImapClient'];
   davStore?: DavStore;
+  /** Overrides the WebAuthn manager (default: built from the `GULOGULO_WEBAUTHN_*` settings). */
+  webauthn?: MfaWebAuthnManager;
+  /** Environment that holds the `GULOGULO_WEBAUTHN_*` settings (default: `process.env`). */
+  environment?: Record<string, string | undefined>;
 }
 
 /**
@@ -20,7 +28,7 @@ export interface ProductionRuntimeOptions extends RuntimeServerOptions {
  * with the web resource APIs wired to the real IMAP mailbox, the persistent
  * DAV stores and the tenant discovery contract instead of its defaults.
  */
-export function createProductionRuntimeServer({ createImapClient, ...options }: ProductionRuntimeOptions = {}): RuntimeServer {
+export function createProductionRuntimeServer({ createImapClient, webauthn, environment, ...options }: ProductionRuntimeOptions = {}): RuntimeServer {
   const { config, logger, davStore } = options;
   // An injected contract wins; otherwise derive it from the standard `tenant` and `mail` configuration.
   const derived = options.discoveryContract === undefined ? resolveDiscoveryFromConfig(config) : undefined;
@@ -28,10 +36,20 @@ export function createProductionRuntimeServer({ createImapClient, ...options }: 
   if (discoveryContract === undefined) {
     logger?.warn('discovery_not_configured', { hint: 'set tenant.id and tenant.domain (GULOGULO_TENANT_ID, GULOGULO_TENANT_DOMAIN)' });
   }
+  // A required WebAuthn policy that cannot operate throws here, so start-up stops instead of locking every user out at login.
+  const mfaGate = options.mfaGate ?? (() => {
+    const mfaConfig = config ?? loadConfig();
+    return createDefaultMfaGate({
+      config: mfaConfig,
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+      webauthn: webauthn ?? resolveProductionWebAuthn({ config: mfaConfig, ...(environment === undefined ? {} : { environment }), logger, clock: options.clock }),
+    });
+  })();
   return createRuntimeServer({
     ...options,
     discoveryContract,
     ...(derived === undefined ? {} : { discoveryTenantId: options.discoveryTenantId ?? derived.discoveryTenantId }),
+    mfaGate,
     apiResources: {
       ...createProductionApiResources({
         davStore,
