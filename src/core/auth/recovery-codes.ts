@@ -10,7 +10,7 @@ export interface RecoveryOptions {
   clock?: () => number | Date; randomBytesFn?: (size: number) => Buffer; count?: number; maxFailures?: number; lockoutMs?: number;
   rateLimiter?: (request: { action: string; key: string; tenantId: string; userId: string; factorId: string }) => boolean | { allowed: boolean };
   authorizeRevocation?: (request: { actorId: string; actorRole: string; tenantId: string; userId: string; factorId: string | undefined }) => boolean;
-  audit?: (event: Readonly<Record<string, string | number | boolean>>) => void; factors?: Map<string, RecoveryRecord>;
+  audit?: (event: Readonly<Record<string, string | number | boolean>>) => void; factors?: FactorStore<RecoveryRecord>;
 }
 
 import {
@@ -18,6 +18,8 @@ import {
   randomBytes as nodeRandomBytes,
   timingSafeEqual,
 } from 'node:crypto';
+
+import type { FactorStore } from './durable-factor-store.ts';
 
 export const RECOVERY_CODE_COUNT = 10;
 export const RECOVERY_CODE_BYTES = 10;
@@ -139,6 +141,8 @@ export function createRecoveryCodeManager({
   if (factors === null || typeof factors.get !== 'function' || typeof factors.set !== 'function' || typeof factors.delete !== 'function') throw authError('factors must implement get, set, and delete', 'INVALID_FACTOR_STORE');
   if (typeof authorizeRevocation !== 'function') throw authError('authorizeRevocation must be a function', 'INVALID_AUTHORIZER');
   const attempts = new Map<string, { failed: number; lockedUntil: number }>();
+  // A durable store makes each read-check-write sequence atomic across processes.
+  const locked = <R>(operation: () => R): R => (typeof factors.withLock === 'function' ? factors.withLock(operation) : operation());
 
   function scope(record: RecoveryRecord, tenantId: unknown, userId: unknown) {
     assertIdentityPart(tenantId, 'tenantId');
@@ -213,6 +217,7 @@ export function createRecoveryCodeManager({
     candidate.usedAt = now;
     attempts.delete(id);
     record.usedAt = now;
+    factors.set(id, record);
     auditEvent(audit, { eventType: 'auth.recovery.used', tenantId, userId, factorId: id, remainingCodes: metadata(record).remainingCodes, occurredAt: now });
     return Object.freeze({ recovered: true, factor: metadata(record) });
   }
@@ -236,6 +241,7 @@ export function createRecoveryCodeManager({
     if (typeof reason !== 'string' || reason.length < 1 || reason.length > 128 || /[\r\n]/u.test(reason)) throw authError('reason is invalid', 'INVALID_REASON');
     const now = readTime(clock);
     record.revokedAt = now;
+    factors.set(id, record);
     attempts.delete(id);
     auditEvent(audit, { eventType: 'auth.recovery.revoked', tenantId, userId, factorId: id, actorId, actorRole: role, reason, occurredAt: now });
     return Object.freeze({ revoked: true, factor: metadata(record) });
@@ -253,5 +259,5 @@ export function createRecoveryCodeManager({
     return Object.freeze([...factors.values()].filter((record) => record.tenantId === tenantId && record.userId === userId).map(metadata));
   }
 
-  return Object.freeze({ enroll, consume, revoke, getFactor, listFactorMetadata, factors, configuration: Object.freeze({ count, maxFailures, lockoutMs }) });
+  return Object.freeze({ enroll: (identity?: RecoveryIdentity) => locked(() => enroll(identity)), consume: (request?: RecoveryRequest) => locked(() => consume(request)), revoke: (request?: RecoveryRequest) => locked(() => revoke(request)), getFactor, listFactorMetadata, factors, configuration: Object.freeze({ count, maxFailures, lockoutMs }) });
 }
