@@ -133,8 +133,17 @@ directory. The files have mode `0600`.
 
 - Each write goes to disk before the request ends. Each read checks for a
   change from another instance.
-- A lock file makes a check and a write one step. A recovery code and a TOTP
-  time step work once across all instances and after a restart.
+- A lock on the file `<state file>.lock` makes a check and a write one step. A
+  recovery code and a TOTP time step work once across all instances and after
+  a restart.
+- The lock is a SQLite write lock (`node:sqlite`, Node.js 26.7 or later). The
+  system frees the lock when its owner stops. The runtime never removes a lock
+  because of its age. Do not delete the `.lock` files while a runtime operates.
+- A paused owner keeps the lock. Other writes fail after 5 seconds, and MFA is
+  not skipped.
+- The shared volume must support POSIX file locks between all instances. If
+  `node:sqlite` is not available, the runtime stops at start.
+- A failed write is not kept in memory. The next read loads the state from disk.
 - Every record has a tenant and a user. A request for another scope fails.
 - Pending login challenges stay in memory. They do not survive a restart. The
   user starts the login again.
