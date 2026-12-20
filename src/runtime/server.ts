@@ -24,6 +24,7 @@ import { MailInputError, validateOutgoing } from '../core/mail/message-composer.
 import type { OutgoingMessageInput } from '../core/mail/message-composer.ts';
 import { archiveMessage, MailRouteError, readMessageDetail, SEND_BODY_MAX_BYTES, submitMessage } from './mail-routes.ts';
 import type { MailRouteClients } from './mail-routes.ts';
+import { createMailEventRegistry, openMailEventStream, type MailEventRegistry } from './mail-events.ts';
 
 type LoadedConfig = ReturnType<typeof loadConfig>;
 type RuntimeConfig = Pick<LoadedConfig, 'host' | 'port' | 'serviceName' | 'environment' | 'shutdownTimeoutMs'> & Partial<Omit<LoadedConfig, 'host' | 'port' | 'serviceName' | 'environment' | 'shutdownTimeoutMs'>> & {
@@ -93,6 +94,8 @@ export interface RuntimeServer {
   sessionMailAddress: Map<string, string>;
   /** Cached result of the lazy IMAP IDLE capability probe, per active session. Computed once on first `/api/mail/idle-status` read; cleared alongside `sessionMailAddress`/`webSecurity.mailCredentials` on logout. */
   imapIdleAvailability: Map<string, boolean>;
+  /** Open `/api/events` streams per session. Logout and session replacement close them. */
+  mailEventStreams: MailEventRegistry;
   davStore: DavStore | undefined;
   /** Socket peer addresses allowed to tell us the client's protocol and address (`X-Forwarded-Proto`/`X-Forwarded-For`). */
   trustedProxyAddresses: ReadonlySet<string>;
@@ -320,6 +323,7 @@ function routeName(path: string | null): string {
   if (path === '/api/session') return '/api/session';
   if (path !== null && API_GET_ROUTES.has(path)) return `/api/${API_GET_ROUTES.get(path)}`;
   if (path === '/api/mail/send') return '/api/mail/send';
+  if (path === '/api/events') return '/api/events';
   if (path !== null) {
     const mailMessage = MAIL_MESSAGE_PATH.exec(path);
     if (mailMessage !== null) return mailMessage[2] === undefined ? '/api/mail/message' : '/api/mail/message/archive';
@@ -1410,6 +1414,7 @@ export function createRuntimeServer({
     loginFailures: new Map(),
     sessionMailAddress: new Map(),
     imapIdleAvailability: new Map(),
+    mailEventStreams: createMailEventRegistry(),
     davStore,
     trustedProxyAddresses: new Set(trustedProxyAddresses),
     server: createHttpServer(),
@@ -1483,6 +1488,7 @@ export function createRuntimeServer({
           runtime.webSecurity.logout(cookieHeader);
           runtime.sessionMailAddress.delete(session.sessionId);
           runtime.imapIdleAvailability.delete(session.sessionId);
+          runtime.mailEventStreams.closeSession(session.sessionId);
         }
         const authenticated = runtime.webSecurity.createAuthenticatedSession(identity);
         const csrfToken = runtime.webSecurity.csrf.issue(authenticated.session).token;
@@ -1721,8 +1727,44 @@ export function createRuntimeServer({
       const result = runtime.webSecurity.logout(cookieHeader);
       runtime.sessionMailAddress.delete(session.sessionId);
       runtime.imapIdleAvailability.delete(session.sessionId);
+      runtime.mailEventStreams.closeSession(session.sessionId);
       response.setHeader('set-cookie', result.clearCookie);
       finish(200, responsePayload(runtime, 'ok', requestDetails, { authenticated: false }));
+      return;
+    }
+
+    if (path === '/api/events') {
+      if (method !== 'GET') {
+        response.setHeader('allow', 'GET');
+        finish(405, responsePayload(runtime, 'method_not_allowed', requestDetails, { allow: ['GET'] }));
+        return;
+      }
+      if (session === null) { unauthorized(); return; }
+      const mailAddress = runtime.sessionMailAddress.get(session.sessionId);
+      const password = runtime.webSecurity.mailCredentials.get(session.sessionId);
+      const unavailable = () => finish(503, responsePayload(runtime, 'unavailable', requestDetails, {
+        error: { code: 'EVENTS_UNAVAILABLE', message: 'Live updates are not available.' },
+      }));
+      if (mailAddress === undefined || password === null) { unavailable(); return; }
+      try {
+        const stream = await openMailEventStream({
+          response,
+          createImapClient: mailRouteClients.createImapClient,
+          mailAddress,
+          password,
+          logger: scopedLogger,
+        });
+        const sessionId = session.sessionId;
+        if (response.destroyed) { stream.close(); return; }
+        completed = true;
+        runtime.mailEventStreams.add(sessionId, stream);
+        response.on('close', () => runtime.mailEventStreams.remove(sessionId, stream));
+        runtime.metrics.recordRequest({ method, route, statusCode: 200, durationMs: elapsedMilliseconds(startedAt) });
+        scopedLogger.info('request_completed', { method, route, status_code: 200, result: 'success' });
+      } catch (error) {
+        scopedLogger.warn('mail_event_stream_failed', { error: { name: error instanceof Error ? error.name : 'Error' } });
+        unavailable();
+      }
       return;
     }
 
@@ -2085,6 +2127,7 @@ export function stopServer(
   runtime.state.shuttingDown = true;
   runtime.state.ready = false;
   runtime.logger.info('runtime_shutdown_requested', { signal });
+  runtime.mailEventStreams.closeAll();
 
   return new Promise<void>((resolve) => {
     let settled = false;

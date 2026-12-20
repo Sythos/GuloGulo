@@ -9,6 +9,7 @@ import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 
 import { createDiscoveryContract } from '../core/dav/discovery/index.ts';
+import type { ImapClient } from '../core/mail/imap-client.ts';
 import { createPasswordHasher } from '../core/auth/password-hashing.ts';
 import { createLdapIdentityClient } from '../integrations/ldap-client.ts';
 import type { LdapClientOptions, LdapIdentityClient, LdapSearchOptions, LdapSearchResult, PostgresClientLike, PostgresPoolOptions, QueryResult } from '../integrations/types.ts';
@@ -364,6 +365,93 @@ test('the IMAP IDLE capability probe is unauthenticated-fail-closed, then cached
     assert.equal(logout.statusCode, 200);
     assert.equal(runtime.imapIdleAvailability.size, 0);
     assert.equal(runtime.sessionMailAddress.size, 0);
+  } finally {
+    await stopServer(runtime);
+  }
+});
+
+test('/api/events streams mail.new for the signed-in user and closes on logout', async () => {
+  let idleHandler: ((event: { kind: 'exists' | 'expunge'; sequence: number }) => void) | undefined;
+  const calls: string[] = [];
+  const imap = {
+    connect: async () => { calls.push('connect'); },
+    login: async (user: string) => { calls.push(`login:${user}`); },
+    select: async () => ({ exists: 0, uidNext: 1 }),
+    idle: async (handler: typeof idleHandler) => { idleHandler = handler; return { stop: async () => { calls.push('stop'); } }; },
+    logout: async () => { calls.push('logout'); },
+    close: () => { calls.push('close'); },
+  } as unknown as ImapClient;
+  const { runtime } = makeTestRuntime({
+    authenticateLogin: async ({ email, password }) => email === 'alice@acme.example' && password === 'test-only-password'
+      ? { tenantId: 'acme', domain: 'acme.example', userId: 'alice', actorId: 'alice', role: 'user' }
+      : null,
+    mailClients: { createImapClient: () => imap, createSmtpClient: () => { throw new Error('unused'); } },
+  });
+  await startServer(runtime);
+  try {
+    const anonymous = await requestJson(runtime, '/api/events');
+    assert.equal(anonymous.statusCode, 401);
+
+    const login = await requestJson(runtime, '/api/session/login', {
+      method: 'POST', body: { email: 'alice@acme.example', password: 'test-only-password', rememberMe: false },
+    });
+    const cookie = firstSetCookie(login.headers).split(';', 1)[0];
+    const address = serverAddress(runtime);
+
+    let ended!: Promise<void>;
+    const received = await new Promise<{ contentType: string; text: string }>((resolve, reject) => {
+      const handle = request({ host: address.address, port: address.port, path: '/api/events', headers: { cookie } }, (response) => {
+        let text = '';
+        ended = new Promise<void>((resolveEnded) => { response.on('end', resolveEnded); response.on('close', resolveEnded); });
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          text += chunk;
+          if (text.includes('retry:') && idleHandler !== undefined && !text.includes('mail.new')) idleHandler({ kind: 'exists', sequence: 3 });
+          if (text.includes('event: mail.new')) resolve({ contentType: headerString(response.headers, 'content-type'), text });
+        });
+      });
+      handle.on('error', reject);
+      handle.end();
+    });
+    assert.match(received.contentType, /^text\/event-stream/u);
+    assert.match(received.text, /event: mail\.new/u);
+    assert.match(received.text, /"mailbox":"INBOX"/u);
+    assert.ok(calls.includes('login:alice@acme.example'));
+    assert.doesNotMatch(received.text, /test-only-password/u);
+    assert.equal(runtime.mailEventStreams.size(), 1);
+
+    // Logout ends the open stream and releases its IMAP watch.
+    const logout = await requestJson(runtime, '/api/session/logout', {
+      method: 'POST', headers: { cookie, 'x-csrf-token': csrfToken(login) },
+    });
+    assert.equal(logout.statusCode, 200);
+    await ended;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    assert.ok(calls.includes('stop'));
+    assert.equal(runtime.mailEventStreams.size(), 0);
+  } finally {
+    await stopServer(runtime);
+  }
+});
+
+test('/api/events answers 503 when the IMAP watch cannot start, so the browser keeps polling', async () => {
+  const failing = {
+    connect: async () => { throw new Error('refused'); },
+    close: () => {},
+  } as never;
+  const { runtime } = makeTestRuntime({
+    authenticateLogin: async () => ({ tenantId: 'acme', domain: 'acme.example', userId: 'alice', actorId: 'alice', role: 'user' }),
+    mailClients: { createImapClient: () => failing, createSmtpClient: () => { throw new Error('unused'); } },
+  });
+  await startServer(runtime);
+  try {
+    const login = await requestJson(runtime, '/api/session/login', {
+      method: 'POST', body: { email: 'alice@acme.example', password: 'test-only-password', rememberMe: false },
+    });
+    const cookie = firstSetCookie(login.headers).split(';', 1)[0];
+    const response = await requestJson(runtime, '/api/events', { headers: { cookie } });
+    assert.equal(response.statusCode, 503);
+    assert.equal(runtime.mailEventStreams.size(), 0);
   } finally {
     await stopServer(runtime);
   }
