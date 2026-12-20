@@ -163,13 +163,21 @@ Settings (environment):
 | `GULOGULO_WEBAUTHN_ORIGINS` | Comma-separated HTTPS origins of the web application. Turns WebAuthn on. |
 | `GULOGULO_WEBAUTHN_RP_ID` | Relying-party ID. Default: host of the first origin. |
 | `GULOGULO_WEBAUTHN_STORE_PATH` | Persistent, writable file. Default: `/var/lib/gulogulo/mfa/webauthn-credentials.json`. |
-| `GULOGULO_RECOVERY_STORE_PATH` | Persistent, writable file for recovery-code digests. Used when WebAuthn is on. Default: `/var/lib/gulogulo/mfa/recovery-codes.json`. |
 | `GULOGULO_WEBAUTHN_REQUIRE_UV` | `true` demands user verification. Default: `false`. |
 
 Start-up validates these settings. With `webAuth.webauthn: required`, a missing
 origin, an invalid origin or RP ID, or an unwritable store stops the runtime
 with an actionable error. With `optional`, a missing origin keeps WebAuthn off
 and logs a warning; an invalid value still stops start-up.
+
+When WebAuthn and recovery codes are on, the runtime also stores the
+recovery-code digests on disk. The file is `recovery-factors.json`:
+
+- With `GULOGULO_MFA_STATE_DIR`, the file is in that directory.
+- Without it, the file is in the directory of `GULOGULO_WEBAUTHN_STORE_PATH`.
+
+If you change the directory, copy the file before you start the runtime. If
+you do not copy it, the saved recovery codes stop working.
 
 ## Recovery codes
 
@@ -260,9 +268,6 @@ M6 intentionally leaves these production tasks for later integration work:
 - browser and authenticator interoperability tests for WebAuthn (the server
   flow is tested with a software authenticator only);
 - encrypted secret-store/key-ring rotation;
-- persistent TOTP and recovery-code factor stores (the runtime gate currently
-  keeps them in memory under an ephemeral key, so they do not survive a
-  restart). WebAuthn credentials are already persistent;
 - a shared WebAuthn credential store for several runtime instances (the
   current store is one file);
 - MCP route wiring;

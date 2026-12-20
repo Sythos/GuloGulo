@@ -153,8 +153,10 @@ directory. The files have mode `0600`.
   It stops at start when the key is missing or invalid.
 - A new key makes stored TOTP secrets unreadable. Keep the old key, or let the
   users enroll again. Online key rotation is not available.
-- Without `GULOGULO_MFA_STATE_DIR`, the runtime keeps MFA state in memory and
-  logs `mfa_state_not_persistent`.
+- Without `GULOGULO_MFA_STATE_DIR`, the runtime keeps TOTP factors and recovery
+  codes in memory and logs `mfa_state_not_persistent`. If WebAuthn is on, the
+  recovery codes are an exception. The runtime stores them in
+  `recovery-factors.json` in the directory of `GULOGULO_WEBAUTHN_STORE_PATH`.
 
 ## Failure behavior
 
