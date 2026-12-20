@@ -82,7 +82,8 @@ export interface ImapClient {
   fetchMessage(uid: number, maxBytes: number): Promise<ImapFetchedMessage | null>;
   /** `UID MOVE` (RFC 6851) of one message from the selected mailbox, creating `destination` first when it does not exist yet. */
   moveMessage(uid: number, destination: string): Promise<void>;
-  idle(onEvent: ImapIdleEventHandler): Promise<ImapIdleSession>;
+  /** Starts IDLE. `onClose` runs at most once, when the connection is lost; `stop`, `logout` and `close` do not run it. */
+  idle(onEvent: ImapIdleEventHandler, onClose?: () => void): Promise<ImapIdleSession>;
   logout(): Promise<void>;
   close(): void;
 }
@@ -281,6 +282,8 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
   let unsolicitedHandler: ((line: string) => boolean) | null = null;
   const pendingLines: string[] = [];
   let lineWaiters: Array<(line: string) => void> = [];
+  /** Ends the active IDLE watch, if there is one; `lost` is true when the connection went away by itself. */
+  let endIdle: ((lost: boolean) => void) | null = null;
 
   function nextTag(): string {
     tagSequence += 1;
@@ -405,6 +408,7 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
         });
         s.on('close', () => {
           socket = null;
+          endIdle?.(true);
         });
         readLine()
           .then((greeting) => {
@@ -489,7 +493,7 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
     await command(`UID MOVE ${uid} ${quotedString(destination)}`);
   }
 
-  async function idle(onEvent: ImapIdleEventHandler): Promise<ImapIdleSession> {
+  async function idle(onEvent: ImapIdleEventHandler, onClose?: () => void): Promise<ImapIdleSession> {
     if (socket === null) throw imapClientError('not connected', 'NOT_CONNECTED');
     let tag = nextTag();
     let phase: 'starting' | 'active' | 'ending' = 'starting';
@@ -514,7 +518,17 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
       unsolicitedHandler = null;
       throw imapClientError(`IDLE was not accepted: ${continuation}`, 'COMMAND_REJECTED');
     }
+    // The server can accept IDLE and close the socket before this function continues.
+    if (socket === null) throw imapClientError('not connected', 'NOT_CONNECTED');
     phase = 'active';
+
+    function end(lost: boolean): void {
+      stopped = true;
+      endIdle = null;
+      if (refreshTimer !== null) clearInterval(refreshTimer);
+      if (lost) onClose?.();
+    }
+    endIdle = end;
 
     async function refresh(): Promise<void> {
       if (stopped || refreshing) return;
@@ -531,6 +545,8 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
         phase = 'active';
       } catch (error) {
         logger.warn?.('imap_idle_refresh_failed', { error: { name: error instanceof Error ? error.name : 'Error' } });
+        // Without a renewed IDLE the watch gets no events. The socket close event reports the loss.
+        if (!stopped) socket?.destroy();
       } finally {
         refreshing = false;
       }
@@ -545,8 +561,7 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
 
     async function stop(): Promise<void> {
       if (stopped) return;
-      stopped = true;
-      if (refreshTimer !== null) clearInterval(refreshTimer);
+      end(false);
       phase = 'ending';
       writeLine('DONE');
       await readLine();
@@ -565,6 +580,7 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
   }
 
   function close(): void {
+    endIdle?.(false);
     unsolicitedHandler = null;
     lineWaiters = [];
     socket?.destroy();
