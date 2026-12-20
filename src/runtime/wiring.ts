@@ -2,16 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Sythos (https://www.sythos.net)
 // Author: Sythos (https://www.sythos.net)
 
+import { dirname, resolve } from 'node:path';
+
+import { createDurableFactorStore, createRecoveryCodeManager, recoveryFactorCodec } from '../core/auth/index.ts';
 import { createLocalMailClients } from '../platform/contract/platform-adapter.ts';
 import type { DavStore, MailClientFactories } from '../platform/contract/platform-adapter.ts';
 import { createProductionApiResources } from './api-resources.ts';
 import { loadConfig } from './config.js';
 import { createDefaultMfaGate, mfaPolicyFromConfig } from './mfa.ts';
 import type { MfaWebAuthnManager } from './mfa.ts';
-import { createDurableRecoveryManager, DEFAULT_RECOVERY_STORE_PATH } from './recovery-store.ts';
 import { createRuntimeServer } from './server.ts';
 import type { RuntimeServer, RuntimeServerOptions } from './server.ts';
-import { resolveProductionWebAuthn } from './webauthn.ts';
+import { DEFAULT_WEBAUTHN_STORE_PATH, resolveProductionWebAuthn } from './webauthn.ts';
 
 export interface ProductionRuntimeOptions extends RuntimeServerOptions {
   /** Overrides the IMAP client factory (default: the local mail server from `createLocalMailClients`). Tests inject a fake. */
@@ -34,11 +36,14 @@ export function createProductionRuntimeServer({ createImapClient, webauthn, envi
   const mfaGate = options.mfaGate ?? (() => {
     const mfaConfig = config ?? loadConfig();
     const resolvedWebauthn = webauthn ?? resolveProductionWebAuthn({ config: mfaConfig, ...(environment === undefined ? {} : { environment }), logger, clock: options.clock });
-    // Recovery codes must outlive a restart whenever the WebAuthn credentials do.
+    // Recovery codes must outlive a restart whenever the WebAuthn credentials do, so they go in the same directory.
     const recovery = resolvedWebauthn !== undefined && webauthn === undefined && mfaPolicyFromConfig(mfaConfig).recoveryCodes
-      ? createDurableRecoveryManager({
-        path: (environment ?? process.env).GULOGULO_RECOVERY_STORE_PATH ?? DEFAULT_RECOVERY_STORE_PATH,
+      ? createRecoveryCodeManager({
         clock: () => (options.clock ?? (() => new Date()))().getTime(),
+        factors: createDurableFactorStore({
+          file: resolve(dirname((environment ?? process.env).GULOGULO_WEBAUTHN_STORE_PATH ?? DEFAULT_WEBAUTHN_STORE_PATH), 'recovery-factors.json'),
+          codec: recoveryFactorCodec,
+        }),
       })
       : undefined;
     return createDefaultMfaGate({

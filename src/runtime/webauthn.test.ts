@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { request, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
@@ -425,6 +425,46 @@ test('a recovery code replaces a lost key once, and only for a key that is alrea
     assert.equal(reused.headers['set-cookie'], undefined);
   } finally {
     await stopServer(runtime);
+    store.cleanup();
+  }
+});
+
+test('recovery codes survive a restart of the production runtime and a used code stays used', async () => {
+  const store = temporaryStore();
+  const verify = (runtime: TestRuntime, mfaToken: unknown, code: string) => send(runtime, 'POST', '/api/session/mfa/verify', { mfaToken, method: 'recovery', code });
+  try {
+    let codes: string[] = [];
+    const first = productionRuntime(store.path, 'required', {}, true);
+    await startServer(first);
+    try {
+      const registered = await register(first, new SoftwareAuthenticator());
+      assert.equal(registered.statusCode, 200);
+      codes = (registered.body.recoveryCodes as unknown[]).map(text);
+      const used = await verify(first, (await login(first)).body.mfaToken, codes[0]);
+      assert.equal(used.statusCode, 200);
+    } finally {
+      await stopServer(first);
+    }
+
+    // The codes are next to the credentials, as digests only.
+    const stored = readFileSync(join(dirname(store.path), 'recovery-factors.json'), 'utf8');
+    for (const code of codes) assert.equal(stored.includes(code), false);
+
+    const second = productionRuntime(store.path, 'required', {}, true);
+    await startServer(second);
+    try {
+      const challenge = await login(second);
+      assert.equal(challenge.body.recoveryAvailable, true);
+      const reused = await verify(second, challenge.body.mfaToken, codes[0]);
+      assert.equal(reused.statusCode, 401);
+      assert.equal(reused.headers['set-cookie'], undefined);
+      const unused = await verify(second, challenge.body.mfaToken, codes[1]);
+      assert.equal(unused.statusCode, 200);
+      assert.ok(unused.headers['set-cookie']);
+    } finally {
+      await stopServer(second);
+    }
+  } finally {
     store.cleanup();
   }
 });

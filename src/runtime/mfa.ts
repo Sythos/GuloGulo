@@ -415,9 +415,10 @@ export function createInMemoryRecoveryManager({ clock }: { clock: () => number }
 }
 
 /**
- * Default runtime gate: in-memory TOTP and recovery-code stores under an
- * ephemeral secret key, so enrolled factors do not survive a restart. WebAuthn
- * is only active when a manager is injected (`createProductionRuntimeServer`
+ * Default runtime gate: an in-memory TOTP store under an ephemeral secret key,
+ * so enrolled TOTP factors do not survive a restart. Recovery codes are also in
+ * memory, unless the caller injects a durable `recovery` manager. WebAuthn is
+ * only active when a manager is injected (`createProductionRuntimeServer`
  * builds it in `webauthn.ts`); a `required` WebAuthn policy without one fails
  * closed at login.
  */
