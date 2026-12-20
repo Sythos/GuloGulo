@@ -194,6 +194,16 @@ subscription key, support `Last-Event-ID`, send bounded heartbeats, and close
 the stream on logout or revocation. Reconnect backoff and queue limits belong to
 the server contract; event payloads must remain metadata-only.
 
+The server now provides `GET /api/events` (`src/runtime/mail-events.ts`). It
+needs a session, opens one IMAP IDLE connection with the login of that session,
+and sends `mail.new` events with the mailbox name and a sequence number. It
+sends a heartbeat every 25 seconds. It ends after 10 minutes, on logout, and
+when the IMAP connection is lost. It answers 503 when the IMAP watch cannot
+start, or when the session ends before the watch starts. `Last-Event-ID` replay
+is not implemented. The browser stops the mail refresh timer only when the IMAP
+probe reports IDLE and the stream is open. It starts the timer again when the
+stream reports an error or closes.
+
 ## User backup hook
 
 `src/web/backup/backup-request.ts` is the small application hook for a user's

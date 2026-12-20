@@ -3,14 +3,18 @@
 // Author: Sythos (https://www.sythos.net)
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { request, type IncomingHttpHeaders } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
-import { generateTotpCode } from '../core/auth/index.ts';
+import { FactorStoreError, createDurableFactorStore, createRecoveryCodeManager, generateTotpCode, recoveryFactorCodec } from '../core/auth/index.ts';
 import { createLogger } from './logger.js';
-import { createInMemoryRecoveryManager, createInMemoryTotpManager, createMfaGate, type MfaPolicy, type MfaWebAuthnManager } from './mfa.ts';
+import { MfaUnavailableError, createDurableMfaGate, createInMemoryRecoveryManager, createInMemoryTotpManager, createMfaGate, parseMfaProtectionKey, type MfaLoginInput, type MfaPolicy, type MfaWebAuthnManager } from './mfa.ts';
 import { createRuntimeServer, startServer, stopServer } from './server.ts';
 
 interface JsonResponse { statusCode: number | undefined; headers: IncomingHttpHeaders; body: Record<string, unknown> }
@@ -336,4 +340,216 @@ test('required WebAuthn fails closed without a verifier, and both factors must b
   } finally {
     await stopServer(both.runtime);
   }
+});
+
+const DURABLE_CONFIG = { webAuth: { totp: 'required', webauthn: 'disabled', recoveryCodes: true } };
+const DURABLE_KEY = Buffer.alloc(32, 9);
+
+function durableLogin(email: string): MfaLoginInput {
+  const user = USERS[email];
+  assert.ok(user !== undefined);
+  return { identity: { ...user, actorId: user.userId, role: 'user' }, email, password: PASSWORD, rememberMe: false };
+}
+
+function durableGate(directory: string, clockMs: () => number, protectionKey = DURABLE_KEY) {
+  return createDurableMfaGate({ config: DURABLE_CONFIG, clock: () => new Date(clockMs()), stateDirectory: directory, protectionKey });
+}
+
+function challengeToken(result: ReturnType<ReturnType<typeof durableGate>['begin']>): string {
+  assert.ok(result.required);
+  return result.challenge.mfaToken;
+}
+
+/** Enrolls a TOTP factor for the user and returns its secret and the recovery codes. */
+function enrollDurable(gate: ReturnType<typeof durableGate>, email: string, nowMs: number) {
+  const token = challengeToken(gate.begin(durableLogin(email)));
+  const enrollment = gate.enrollTotp(token);
+  assert.equal(enrollment.status, 'ok');
+  if (enrollment.status !== 'ok') throw new Error('Expected enrollment');
+  const step = gate.verifyTotp(token, generateTotpCode(enrollment.secret, Math.floor(nowMs / 1000 / 30)));
+  assert.equal(step.status, 'complete');
+  if (step.status !== 'complete' || step.recoveryCodes === undefined) throw new Error('Expected recovery codes');
+  return { secret: enrollment.secret, recoveryCodes: step.recoveryCodes };
+}
+
+test('durable MFA gate keeps an enrolled TOTP factor required and working after a restart', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    let nowMs = START;
+    const { secret } = enrollDurable(durableGate(directory, () => nowMs), 'alice@acme.example', nowMs);
+
+    // A new gate over the same directory stands for a restarted runtime.
+    nowMs += 60_000;
+    const restarted = durableGate(directory, () => nowMs);
+    const begin = restarted.begin(durableLogin('alice@acme.example'));
+    assert.ok(begin.required);
+    assert.deepEqual(begin.challenge.factors, [{ type: 'totp', required: true, enrolled: true, satisfied: false }]);
+    assert.equal(restarted.verifyTotp(begin.challenge.mfaToken, '000000').status, 'failed');
+    const done = restarted.verifyTotp(begin.challenge.mfaToken, generateTotpCode(secret, Math.floor(nowMs / 1000 / 30)));
+    assert.equal(done.status, 'complete');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable MFA gate consumes a recovery code once across restart and a second instance', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const nowMs = START;
+    const first = durableGate(directory, () => nowMs);
+    const { recoveryCodes } = enrollDurable(first, 'alice@acme.example', nowMs);
+    const code = recoveryCodes[0];
+    assert.ok(code !== undefined);
+
+    const token = challengeToken(first.begin(durableLogin('alice@acme.example')));
+    assert.equal(first.verifyRecovery(token, code).status, 'complete');
+
+    // The second instance reloads the shared state and rejects the used code.
+    const second = durableGate(directory, () => nowMs);
+    assert.equal(second.verifyRecovery(challengeToken(second.begin(durableLogin('alice@acme.example'))), code).status, 'failed');
+    // The restarted first instance rejects it too, while an unused code still works.
+    const restarted = durableGate(directory, () => nowMs);
+    assert.equal(restarted.verifyRecovery(challengeToken(restarted.begin(durableLogin('alice@acme.example'))), code).status, 'failed');
+    const other = recoveryCodes[1];
+    assert.ok(other !== undefined);
+    assert.equal(restarted.verifyRecovery(challengeToken(restarted.begin(durableLogin('alice@acme.example'))), other).status, 'complete');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable MFA gate does not bypass MFA when the store is unreadable or the key is wrong', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const nowMs = START;
+    const { secret } = enrollDurable(durableGate(directory, () => nowMs), 'alice@acme.example', nowMs);
+
+    const wrongKey = durableGate(directory, () => nowMs + 60_000, Buffer.alloc(32, 1));
+    const wrongKeyToken = challengeToken(wrongKey.begin(durableLogin('alice@acme.example')));
+    assert.equal(wrongKey.verifyTotp(wrongKeyToken, generateTotpCode(secret, Math.floor((nowMs + 60_000) / 1000 / 30))).status, 'failed');
+
+    writeFileSync(join(directory, 'totp-factors.json'), '{ not json');
+    const broken = durableGate(directory, () => nowMs);
+    assert.throws(() => broken.begin(durableLogin('alice@acme.example')), MfaUnavailableError);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable MFA gate keeps factors inside their tenant and user scope', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const nowMs = START;
+    const gate = durableGate(directory, () => nowMs);
+    const { secret } = enrollDurable(gate, 'alice@acme.example', nowMs);
+
+    for (const email of ['alice@other.example', 'bob@acme.example']) {
+      const begin = durableGate(directory, () => nowMs + 60_000).begin(durableLogin(email));
+      assert.ok(begin.required);
+      // The other identity is still challenged and has no enrolled factor.
+      assert.deepEqual(begin.challenge.factors, [{ type: 'totp', required: true, enrolled: false, satisfied: false }]);
+    }
+    const other = durableGate(directory, () => nowMs + 60_000);
+    const token = challengeToken(other.begin(durableLogin('alice@other.example')));
+    assert.equal(other.verifyTotp(token, generateTotpCode(secret, Math.floor((nowMs + 60_000) / 1000 / 30))).status, 'not_allowed');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function faultyRecoveryStore(file: string) {
+  const fault = { active: false };
+  const store = createDurableFactorStore({
+    file,
+    codec: {
+      encode(record) {
+        if (fault.active) throw new Error('synthetic write fault');
+        return recoveryFactorCodec.encode(record);
+      },
+      decode: (value: unknown) => recoveryFactorCodec.decode(value),
+    },
+  });
+  return { fault, store };
+}
+
+test('durable store drops a recovery code change that failed to persist', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const { fault, store } = faultyRecoveryStore(join(directory, 'recovery-factors.json'));
+    const manager = createRecoveryCodeManager({ clock: () => START, factors: store });
+    const enrollment = manager.enroll({ tenantId: 'acme.example', userId: 'alice' });
+    const code = enrollment.codes[0];
+    assert.ok(code !== undefined);
+    const request = { factorId: enrollment.factor.factorId, tenantId: 'acme.example', userId: 'alice', code };
+
+    fault.active = true;
+    assert.throws(() => manager.consume(request), FactorStoreError);
+    fault.active = false;
+    // The failed use must not stay in the cache: the code works once, and only once.
+    assert.equal(manager.consume(request).recovered, true);
+    assert.equal(manager.consume(request).recovered, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable store drops an enrollment that failed to persist', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const { fault, store } = faultyRecoveryStore(join(directory, 'recovery-factors.json'));
+    const manager = createRecoveryCodeManager({ clock: () => START, factors: store });
+    fault.active = true;
+    assert.throws(() => manager.enroll({ tenantId: 'acme.example', userId: 'alice' }), FactorStoreError);
+    fault.active = false;
+    assert.deepEqual(manager.listFactorMetadata({ tenantId: 'acme.example', userId: 'alice' }), []);
+    const other = createDurableFactorStore({ file: join(directory, 'recovery-factors.json'), codec: recoveryFactorCodec });
+    assert.deepEqual([...other.values()], []);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable store lock is not taken from a live owner because of its age', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const file = join(directory, 'recovery-factors.json');
+    const first = createDurableFactorStore({ file, codec: recoveryFactorCodec });
+    const second = createDurableFactorStore({ file, codec: recoveryFactorCodec, lockTimeoutMs: 100 });
+    const record = (factorId: string) => ({ factorId, tenantId: 'acme.example', userId: 'alice', createdAt: START, revokedAt: undefined, usedAt: undefined, codes: new Map() });
+
+    first.withLock?.(() => {
+      const old = new Date(START - 3_600_000);
+      utimesSync(`${file}.lock`, old, old);
+      assert.throws(() => second.set('recovery_second', record('recovery_second')), (error: unknown) => error instanceof FactorStoreError && error.code === 'FACTOR_STORE_UNAVAILABLE');
+      first.set('recovery_first', record('recovery_first'));
+    });
+    // After the owner releases the lock, the other store writes and both records are on disk.
+    second.set('recovery_second', record('recovery_second'));
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as { factors: { factorId: string }[] };
+    assert.deepEqual(saved.factors.map((factor) => factor.factorId).sort(), ['recovery_first', 'recovery_second']);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('durable store lock is freed when its owner process is killed', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'gulogulo-mfa-'));
+  try {
+    const file = join(directory, 'recovery-factors.json');
+    const store = createDurableFactorStore({ file, codec: recoveryFactorCodec, lockTimeoutMs: 2000 });
+    const script = "const { DatabaseSync } = require('node:sqlite'); const database = new DatabaseSync(process.argv[1]); database.exec('BEGIN IMMEDIATE'); process.kill(process.pid, 'SIGKILL');";
+    const child = spawnSync(process.execPath, ['-e', script, `${file}.lock`]);
+    assert.equal(child.signal, 'SIGKILL');
+    // The lock file still exists, but the kernel freed the lock.
+    store.set('recovery_after_kill', { factorId: 'recovery_after_kill', tenantId: 'acme.example', userId: 'alice', createdAt: START, revokedAt: undefined, usedAt: undefined, codes: new Map() });
+    assert.equal(store.has('recovery_after_kill'), true);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('parseMfaProtectionKey accepts only a 32-byte key', () => {
+  assert.equal(parseMfaProtectionKey(`${DURABLE_KEY.toString('base64url')}\n`).equals(DURABLE_KEY), true);
+  assert.throws(() => parseMfaProtectionKey(Buffer.alloc(16).toString('base64url')), MfaUnavailableError);
+  assert.throws(() => parseMfaProtectionKey(''), MfaUnavailableError);
 });

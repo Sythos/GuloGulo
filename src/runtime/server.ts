@@ -24,6 +24,7 @@ import { MailInputError, validateOutgoing } from '../core/mail/message-composer.
 import type { OutgoingMessageInput } from '../core/mail/message-composer.ts';
 import { archiveMessage, FOLDER_MAILBOXES, MailRouteError, readMessageDetail, SEND_BODY_MAX_BYTES, submitMessage } from './mail-routes.ts';
 import type { MailRouteClients } from './mail-routes.ts';
+import { createMailEventRegistry, openMailEventStream, type MailEventRegistry } from './mail-events.ts';
 
 type LoadedConfig = ReturnType<typeof loadConfig>;
 type RuntimeConfig = Pick<LoadedConfig, 'host' | 'port' | 'serviceName' | 'environment' | 'shutdownTimeoutMs'> & Partial<Omit<LoadedConfig, 'host' | 'port' | 'serviceName' | 'environment' | 'shutdownTimeoutMs'>> & {
@@ -47,6 +48,10 @@ export interface ApiResourceContext {
   readonly domain: string | undefined;
   readonly mailCredentials: { readonly mailAddress: string; readonly password: string } | null;
   readonly logger: RuntimeLogger;
+  /** Folder or search the web UI asked for; absent means the default inbox listing. */
+  readonly mailQuery?: { readonly folder: string; readonly search: string | null };
+  /** DAV service the web UI asked about; absent means the full discovery document. */
+  readonly discoveryService?: 'caldav' | 'carddav';
 }
 type ApiResource = (scope: ApiScope, context: ApiResourceContext) => Promise<Record<string, unknown>> | Record<string, unknown>;
 type ApiResources = Record<ApiResourceName, ApiResource>;
@@ -93,6 +98,8 @@ export interface RuntimeServer {
   sessionMailAddress: Map<string, string>;
   /** Cached result of the lazy IMAP IDLE capability probe, per active session. Computed once on first `/api/mail/idle-status` read; cleared alongside `sessionMailAddress`/`webSecurity.mailCredentials` on logout. */
   imapIdleAvailability: Map<string, boolean>;
+  /** Starting and open `/api/events` streams per session. Logout and session replacement close them. */
+  mailEventStreams: MailEventRegistry;
   davStore: DavStore | undefined;
   /** Socket peer addresses allowed to tell us the client's protocol and address (`X-Forwarded-Proto`/`X-Forwarded-For`). */
   trustedProxyAddresses: ReadonlySet<string>;
@@ -176,6 +183,41 @@ const API_GET_ROUTES = new Map<string, ApiResourceName>([
   ['/api/contacts', 'contacts'],
   ['/api/discovery', 'discovery'],
 ]);
+
+const MAIL_FOLDER_PATH = /^\/api\/mail\/folders\/([^/]+)$/u;
+const MAIL_FOLDERS = new Set(['inbox', 'starred', 'sent', 'drafts', 'trash', 'archive']);
+const MAIL_SEARCH_MAX_LENGTH = 200;
+const DISCOVERY_SERVICE_PATHS = new Map<string, 'caldav' | 'carddav'>([
+  ['/api/discovery/caldav', 'caldav'],
+  ['/api/discovery/carddav', 'carddav'],
+]);
+
+interface ApiGetRoute {
+  readonly resource: ApiResourceName;
+  readonly mailQuery?: { readonly folder: string; readonly search: string | null };
+  readonly discoveryService?: 'caldav' | 'carddav';
+}
+
+/** Resolves the read-only API paths the web UI calls: the plain resource paths plus folder, search and per-service discovery. */
+function resolveApiGetRoute(path: string, request: IncomingMessage): ApiGetRoute | null {
+  const plain = API_GET_ROUTES.get(path);
+  if (plain !== undefined) return { resource: plain };
+  const service = DISCOVERY_SERVICE_PATHS.get(path);
+  if (service !== undefined) return { resource: 'discovery', discoveryService: service };
+  const folderMatch = MAIL_FOLDER_PATH.exec(path);
+  if (folderMatch !== null) {
+    let folder: string;
+    try { folder = decodeURIComponent(folderMatch[1]).toLowerCase(); } catch { return null; }
+    return MAIL_FOLDERS.has(folder) ? { resource: 'mail', mailQuery: { folder, search: null } } : null;
+  }
+  if (path === '/api/mail/search') {
+    let search: string | null;
+    try { search = new URL(request.url ?? '/', 'http://gulogulo.invalid').searchParams.get('q'); } catch { return null; }
+    const trimmed = search?.trim() ?? '';
+    return trimmed.length > 0 && trimmed.length <= MAIL_SEARCH_MAX_LENGTH ? { resource: 'mail', mailQuery: { folder: 'inbox', search: trimmed } } : null;
+  }
+  return null;
+}
 
 // process.versions.bun only exists when the process is actually running
 // under Bun (https://bun.com), never under Node.js - this is Bun's own
@@ -313,7 +355,6 @@ function requestPath(request: IncomingMessage): string | null {
   }
 }
 
-const MAIL_SEARCH_MAX_LENGTH = 200;
 // eslint-disable-next-line no-control-regex
 const MAIL_SEARCH_FORBIDDEN = /[\u0000-\u001f\u007f]/u;
 
@@ -343,7 +384,11 @@ function routeName(path: string | null): string {
   if (path === '/api/session/logout') return '/api/session/logout';
   if (path === '/api/session') return '/api/session';
   if (path !== null && API_GET_ROUTES.has(path)) return `/api/${API_GET_ROUTES.get(path)}`;
+  if (path !== null && DISCOVERY_SERVICE_PATHS.has(path)) return '/api/discovery';
+  if (path !== null && MAIL_FOLDER_PATH.test(path)) return '/api/mail/folders';
+  if (path === '/api/mail/search') return '/api/mail/search';
   if (path === '/api/mail/send') return '/api/mail/send';
+  if (path === '/api/events') return '/api/events';
   if (path !== null) {
     const mailMessage = MAIL_MESSAGE_PATH.exec(path);
     if (mailMessage !== null) return mailMessage[2] === undefined ? '/api/mail/message' : '/api/mail/message/archive';
@@ -1434,6 +1479,7 @@ export function createRuntimeServer({
     loginFailures: new Map(),
     sessionMailAddress: new Map(),
     imapIdleAvailability: new Map(),
+    mailEventStreams: createMailEventRegistry(),
     davStore,
     trustedProxyAddresses: new Set(trustedProxyAddresses),
     server: createHttpServer(),
@@ -1507,6 +1553,7 @@ export function createRuntimeServer({
           runtime.webSecurity.logout(cookieHeader);
           runtime.sessionMailAddress.delete(session.sessionId);
           runtime.imapIdleAvailability.delete(session.sessionId);
+          runtime.mailEventStreams.closeSession(session.sessionId);
         }
         const authenticated = runtime.webSecurity.createAuthenticatedSession(identity);
         const csrfToken = runtime.webSecurity.csrf.issue(authenticated.session).token;
@@ -1745,8 +1792,53 @@ export function createRuntimeServer({
       const result = runtime.webSecurity.logout(cookieHeader);
       runtime.sessionMailAddress.delete(session.sessionId);
       runtime.imapIdleAvailability.delete(session.sessionId);
+      runtime.mailEventStreams.closeSession(session.sessionId);
       response.setHeader('set-cookie', result.clearCookie);
       finish(200, responsePayload(runtime, 'ok', requestDetails, { authenticated: false }));
+      return;
+    }
+
+    if (path === '/api/events') {
+      if (method !== 'GET') {
+        response.setHeader('allow', 'GET');
+        finish(405, responsePayload(runtime, 'method_not_allowed', requestDetails, { allow: ['GET'] }));
+        return;
+      }
+      if (session === null) { unauthorized(); return; }
+      const mailAddress = runtime.sessionMailAddress.get(session.sessionId);
+      const password = runtime.webSecurity.mailCredentials.get(session.sessionId);
+      const unavailable = () => finish(503, responsePayload(runtime, 'unavailable', requestDetails, {
+        error: { code: 'EVENTS_UNAVAILABLE', message: 'Live updates are not available.' },
+      }));
+      if (mailAddress === undefined || password === null) { unavailable(); return; }
+      const sessionId = session.sessionId;
+      // The stream is registered before it starts, so logout, session replacement and shutdown also cancel the startup.
+      const controller = new AbortController();
+      const stream = { close: () => controller.abort() };
+      runtime.mailEventStreams.add(sessionId, stream);
+      response.on('close', () => {
+        runtime.mailEventStreams.remove(sessionId, stream);
+        stream.close();
+      });
+      try {
+        await openMailEventStream({
+          response,
+          createImapClient: mailRouteClients.createImapClient,
+          mailAddress,
+          password,
+          signal: controller.signal,
+          isActive: () => runtime.webSecurity.sessions.getActiveSession(sessionId) !== null
+            && !response.destroyed && !runtime.state.shuttingDown,
+          logger: scopedLogger,
+        });
+        completed = true;
+        runtime.metrics.recordRequest({ method, route, statusCode: 200, durationMs: elapsedMilliseconds(startedAt) });
+        scopedLogger.info('request_completed', { method, route, status_code: 200, result: 'success' });
+      } catch (error) {
+        runtime.mailEventStreams.remove(sessionId, stream);
+        scopedLogger.warn('mail_event_stream_failed', { error: { name: error instanceof Error ? error.name : 'Error' } });
+        unavailable();
+      }
       return;
     }
 
@@ -1861,16 +1953,18 @@ export function createRuntimeServer({
       return;
     }
 
-    if (API_GET_ROUTES.has(path)) {
+    const apiGetRoute = resolveApiGetRoute(path, request);
+    if (apiGetRoute !== null) {
       if (method !== 'GET' && method !== 'HEAD') {
         response.setHeader('allow', 'GET, HEAD');
         finish(405, responsePayload(runtime, 'method_not_allowed', requestDetails, { allow: ['GET', 'HEAD'] }));
         return;
       }
       if (session === null) { unauthorized(); return; }
-      const resourceName = API_GET_ROUTES.get(path)!;
-      let mailQuery: { folder: string; search: string | null } | undefined;
-      if (resourceName === 'mail') {
+      const resourceName = apiGetRoute.resource;
+      // The folder and search routes carry their own query; the plain mail route reads `?folder=` and `?q=`.
+      let mailQuery = apiGetRoute.mailQuery;
+      if (resourceName === 'mail' && mailQuery === undefined) {
         const parsed = parseMailListQuery(request.url);
         if ('error' in parsed) {
           finish(400, responsePayload(runtime, 'error', requestDetails, { error: parsed.error }));
@@ -1890,6 +1984,7 @@ export function createRuntimeServer({
           mailCredentials: mailAddress === undefined || mailPassword === null ? null : { mailAddress, password: mailPassword },
           ...(mailQuery === undefined ? {} : { mailQuery }),
           logger: scopedLogger,
+          ...(apiGetRoute.discoveryService === undefined ? {} : { discoveryService: apiGetRoute.discoveryService }),
         });
         const directResource = resourceName === 'mail'
           ? { messages: Array.isArray(data?.messages) ? data.messages : [] }
@@ -1897,7 +1992,7 @@ export function createRuntimeServer({
             ? { events: Array.isArray(data?.events) ? data.events : [] }
             : resourceName === 'contacts'
               ? { contacts: Array.isArray(data?.contacts) ? data.contacts : [] }
-              : { services: Array.isArray(data?.services) ? data.services : [] };
+              : { services: Array.isArray(data?.services) ? data.services : [], ...(typeof data?.available === 'boolean' ? { available: data.available } : {}) };
         finish(200, responsePayload(runtime, 'ok', requestDetails, {
           scope: { tenantId: session.tenantId, userId: session.userId },
           ...directResource,
@@ -2119,6 +2214,7 @@ export function stopServer(
   runtime.state.shuttingDown = true;
   runtime.state.ready = false;
   runtime.logger.info('runtime_shutdown_requested', { signal });
+  runtime.mailEventStreams.closeAll();
 
   return new Promise<void>((resolve) => {
     let settled = false;

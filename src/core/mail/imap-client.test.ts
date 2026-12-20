@@ -11,7 +11,7 @@ import { createImapClient } from './imap-client.ts';
 
 const MESSAGE = 'Subject: Hi\r\n\r\nline one\r\n\r\nüber\r\n';
 
-async function withServer(handler: (line: string, write: (text: string) => void) => void, run: (port: number) => Promise<void>): Promise<void> {
+async function withServer(handler: (line: string, write: (text: string) => void, disconnect: () => void) => void, run: (port: number) => Promise<void>): Promise<void> {
   const server: Server = createServer((socket) => {
     socket.write('* OK ready\r\n');
     let pending = '';
@@ -19,7 +19,7 @@ async function withServer(handler: (line: string, write: (text: string) => void)
       pending += chunk.toString('utf8');
       let index = pending.indexOf('\r\n');
       while (index !== -1) {
-        handler(pending.slice(0, index), (text) => socket.write(text));
+        handler(pending.slice(0, index), (text) => socket.write(text), () => socket.destroy());
         pending = pending.slice(index + 2);
         index = pending.indexOf('\r\n');
       }
@@ -108,5 +108,64 @@ test('a rejected SELECT carries the bracketed response code and nothing taken fr
       (error as { code?: string }).code === 'COMMAND_REJECTED' && error.responseCode === undefined
     ));
     client.close();
+  });
+});
+
+function serveIdle(line: string, write: (text: string) => void): void {
+  const [tag, verb] = line.split(' ');
+  if (verb === 'IDLE') write('+ idling\r\n');
+  else write(line === 'DONE' ? 'A0001 OK done\r\n' : `${tag} OK done\r\n`);
+}
+
+test('idle reports a lost connection once', async () => {
+  let drop = () => {};
+  await withServer((line, write, disconnect) => {
+    drop = disconnect;
+    serveIdle(line, write);
+  }, async (port) => {
+    const client = createImapClient({ host: '127.0.0.1', port, tls: false });
+    await client.connect();
+    let losses = 0;
+    let reportLoss = () => {};
+    const lost = new Promise<void>((resolve) => { reportLoss = resolve; });
+    const session = await client.idle(() => {}, () => { losses += 1; reportLoss(); });
+    drop();
+    await lost;
+    await session.stop();
+    client.close();
+    assert.equal(losses, 1);
+  });
+});
+
+test('idle reports a lost connection when the IDLE renewal is refused', async () => {
+  let idleCommands = 0;
+  await withServer((line, write) => {
+    if (line.endsWith(' IDLE')) idleCommands += 1;
+    if (idleCommands === 2) write(`${line.split(' ')[0]} NO refused\r\n`);
+    else serveIdle(line, write);
+  }, async (port) => {
+    const client = createImapClient({ host: '127.0.0.1', port, tls: false, idleRefreshMs: 20 });
+    await client.connect();
+    await new Promise<void>((resolve, reject) => { client.idle(() => {}, resolve).catch(reject); });
+  });
+  assert.equal(idleCommands, 2);
+});
+
+test('idle does not report a loss after a normal stop or close', async () => {
+  await withServer(serveIdle, async (port) => {
+    let losses = 0;
+    const stopped = createImapClient({ host: '127.0.0.1', port, tls: false });
+    await stopped.connect();
+    const session = await stopped.idle(() => {}, () => { losses += 1; });
+    await session.stop();
+    await stopped.logout();
+
+    const closed = createImapClient({ host: '127.0.0.1', port, tls: false });
+    await closed.connect();
+    await closed.idle(() => {}, () => { losses += 1; });
+    closed.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(losses, 0);
   });
 });

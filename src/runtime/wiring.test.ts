@@ -4,8 +4,11 @@
 
 import assert from 'node:assert/strict';
 import { validateICalendar } from '../core/dav/caldav/caldav-contract.ts';
+import { readFile } from 'node:fs/promises';
 import { request, type IncomingHttpHeaders } from 'node:http';
+import { resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 
@@ -38,7 +41,7 @@ function summary(uid: number, subject: string, flags: string[] = []): ImapMessag
 }
 
 const MAILBOXES: Record<string, ImapMessageSummary[]> = {
-  'alice@acme.example': [summary(1, 'alice-secret-subject'), summary(2, 'alice newest', ['\\Seen'])],
+  'alice@acme.example': [summary(1, 'alice-secret-subject', ['\\Flagged']), summary(2, 'alice newest', ['\\Seen'])],
   'bob@acme.example': [summary(1, 'bob-secret-subject')],
   'eve@other.example': [summary(1, 'eve-secret-subject')],
 };
@@ -234,6 +237,7 @@ async function withRuntime(options: { davStore?: DavStore }, run: (runtime: Test
   FakeImapClient.connectError = null;
   FakeImapClient.selectError = null;
   FakeImapClient.logins = [];
+  FakeImapClient.selected = [];
   const runtime = createTestRuntime(options);
   await startServer(runtime);
   try {
@@ -448,4 +452,113 @@ test('unauthenticated requests are still rejected before any backend is touched'
     assert.equal(actors.length, 0);
     assert.deepEqual(FakeImapClient.logins, []);
   });
+});
+
+// Request contract: the requests below are built by the real browser code
+// (`web/dist/app.js`, configured from the attributes of `web/index.html`) and
+// sent over real HTTP to the production wiring. A route renamed on one side only
+// makes these tests fail.
+
+interface BrowserApi { request: (path: string, options?: Record<string, unknown>) => Promise<Record<string, unknown>> }
+interface BrowserApp {
+  buildWebConfig: (documentRef: unknown) => Record<string, string>;
+  createApiClient: (options: Record<string, unknown>) => BrowserApi;
+  readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => string;
+}
+
+async function loadBrowserApp(): Promise<BrowserApp> {
+  const url = pathToFileURL(resolve(process.cwd(), 'web/dist/app.js')).href;
+  return await import(url) as BrowserApp;
+}
+
+async function browserConfig(app: BrowserApp): Promise<Record<string, string>> {
+  const html = await readFile(resolve(process.cwd(), 'web/index.html'), 'utf8');
+  const body = /<body([^>]*)>/u.exec(html)?.[1] ?? '';
+  const dataset: Record<string, string> = {};
+  for (const [, name, value] of body.matchAll(/data-([a-z-]+)="([^"]*)"/gu)) {
+    dataset[name.replace(/-([a-z])/gu, (_match, letter: string) => letter.toUpperCase())] = value;
+  }
+  return app.buildWebConfig({ body: { dataset }, querySelector: () => null });
+}
+
+function browserApi(app: BrowserApp, config: Record<string, string>, runtime: TestRuntime, cookie: string): BrowserApi {
+  const address = runtime.server.address() as AddressInfo;
+  const fetchFn = (url: string, options: Record<string, unknown> = {}) => fetch(`http://${address.address}:${address.port}${url}`, {
+    ...options,
+    headers: { ...Object.fromEntries(new Headers(options.headers as Record<string, string> | undefined)), cookie },
+  });
+  return app.createApiClient({ fetchFn, documentRef: { querySelector: () => null }, config });
+}
+
+test('browser requests for the inbox, folders, search, calendar, contacts and discovery reach real routes', async () => {
+  const app = await loadBrowserApp();
+  const config = await browserConfig(app);
+  const { store } = createFakeDavStore();
+  await withRuntime({ davStore: store }, async (runtime) => {
+    const api = browserApi(app, config, runtime, await login(runtime, 'alice@acme.example'));
+    const subjects = (payload: Record<string, unknown>) => jsonArray(payload.messages).map((message) => jsonObject(message).subject);
+
+    // The browser lists a folder with `/mail/folders/<folder>` and searches with `/mail/search?q=`.
+    assert.deepEqual(subjects(await api.request('/mail/folders/inbox')), ['alice newest', 'alice-secret-subject']);
+    assert.deepEqual(subjects(await api.request('/mail/folders/sent')), ['alice sent invoice', 'alice sent report']);
+    assert.ok(FakeImapClient.selected.includes('Sent'));
+    // Starred is the inbox filtered by the \Flagged flag, not a separate mailbox.
+    assert.deepEqual(subjects(await api.request('/mail/folders/starred')), ['alice-secret-subject']);
+    assert.equal(FakeImapClient.selected.at(-1), 'INBOX');
+    assert.deepEqual(subjects(await api.request(`/mail/search?q=${encodeURIComponent('SECRET')}`)), ['alice-secret-subject']);
+    assert.deepEqual(subjects(await api.request(`/mail/search?q=${encodeURIComponent('no such text')}`)), []);
+
+    const calendar = await api.request(config.calendarPath);
+    assert.equal(jsonObject(jsonArray(calendar.events)[0]).summary, 'alice-secret-event');
+    const contacts = await api.request(config.contactsPath);
+    assert.deepEqual(jsonArray(contacts.contacts).map((contact) => jsonObject(contact).displayName), ['alice-secret-contact']);
+
+    // The browser finds each DAV service in the `services` list of the discovery response.
+    for (const [path, service] of [[config.caldavDiscoveryPath, 'caldav'], [config.carddavDiscoveryPath, 'carddav']] as const) {
+      assert.equal(app.readDiscoveryService(await api.request(path), service), 'available', service);
+    }
+  });
+});
+
+test('browser folder, search and discovery routes keep the same session and tenant checks', async () => {
+  const { store } = createFakeDavStore();
+  await withRuntime({ davStore: store }, async (runtime) => {
+    const paths = ['/api/mail/folders/inbox', '/api/mail/search?q=a', '/api/discovery/caldav', '/api/discovery/carddav'];
+    for (const path of paths) assert.equal((await requestJson(runtime, path)).statusCode, 401, path);
+
+    const cookie = await login(runtime, 'alice@acme.example');
+    for (const path of ['/api/mail/folders/unknown', '/api/mail/search', '/api/mail/search?q=', '/api/discovery/other']) {
+      assert.equal((await requestJson(runtime, path, { headers: { cookie } })).statusCode, 404, path);
+    }
+    const eve = await login(runtime, 'eve@other.example');
+    const eveDiscovery = await requestJson(runtime, '/api/discovery/caldav', { headers: { cookie: eve } });
+    assert.equal(eveDiscovery.statusCode, 503);
+    assert.equal(eveDiscovery.raw.includes('acme.example'), false);
+  });
+});
+
+test('browser realtime fallback: no event stream route, idle status tells the browser to poll', async () => {
+  const app = await loadBrowserApp();
+  const config = await browserConfig(app);
+  const { store } = createFakeDavStore();
+  await withRuntime({ davStore: store }, async (runtime) => {
+    const cookie = await login(runtime, 'alice@acme.example');
+    // The server has no event stream: EventSource gets a non-event-stream answer, reports an error
+    // and the browser shows "Live updates unavailable".
+    const stream = await requestJson(runtime, config.eventsPath, { headers: { cookie, accept: 'text/event-stream' } });
+    assert.notEqual(stream.statusCode, 200);
+    assert.equal(String(stream.headers['content-type'] ?? '').includes('text/event-stream'), false);
+
+    // The fallback is the capability probe plus timed refresh.
+    const api = browserApi(app, config, runtime, cookie);
+    const idle = await api.request('/mail/idle-status');
+    assert.equal(typeof idle.imapIdleAvailable, 'boolean');
+  });
+});
+
+test('web shell source builds the paths that this contract test sends', async () => {
+  const source = await readFile(resolve(process.cwd(), 'web/src/app.ts'), 'utf8');
+  for (const fragment of ['`/mail/messages?${params.toString()}`', "'/mail/idle-status'"]) {
+    assert.ok(source.includes(fragment), fragment);
+  }
 });

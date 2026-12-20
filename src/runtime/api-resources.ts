@@ -21,8 +21,9 @@ interface ApiScope { tenantId: string; userId: string; role: string }
 interface ApiContext {
   readonly domain: string | undefined;
   readonly mailCredentials: { readonly mailAddress: string; readonly password: string } | null;
-  /** Validated query of a mail list request: a folder key from `FOLDER_MAILBOXES` and an optional search text. */
+  /** Validated query of a mail list request: a folder key (`starred` or one from `FOLDER_MAILBOXES`) and an optional search text. */
   readonly mailQuery?: { readonly folder: string; readonly search: string | null };
+  readonly discoveryService?: 'caldav' | 'carddav';
 }
 type ApiResource = (scope: ApiScope, context: ApiContext) => Promise<Record<string, unknown>>;
 export interface ProductionApiResources {
@@ -83,6 +84,14 @@ export function createProductionApiResources({
 
   const resources: ProductionApiResources = {
     async mail(_scope, context) {
+      const folder = context.mailQuery?.folder ?? DEFAULT_MAIL_FOLDER;
+      const search = context.mailQuery?.search ?? null;
+      // `starred` is the INBOX filtered by the \Flagged flag, not a separate mailbox.
+      const starred = folder === 'starred';
+      const mailboxKey = starred ? DEFAULT_MAIL_FOLDER : folder;
+      const mailbox = Object.hasOwn(FOLDER_MAILBOXES, mailboxKey) ? FOLDER_MAILBOXES[mailboxKey] : undefined;
+      if (mailbox === undefined) throw resourceError('mail folder is not supported', 'MAIL_FOLDER_UNSUPPORTED');
+      const idPrefix = mailboxKey === DEFAULT_MAIL_FOLDER ? '' : `${mailboxKey}:`;
       if (createImapClient === undefined) throw resourceError('mail backend is not configured', 'MAIL_BACKEND_UNAVAILABLE');
       const credentials = context.mailCredentials;
       if (credentials === null) throw resourceError('session has no mailbox credentials', 'MAIL_CREDENTIALS_UNAVAILABLE');
@@ -97,10 +106,6 @@ export function createProductionApiResources({
         await client.connect();
         connected = true;
         await client.login(credentials.mailAddress, credentials.password);
-        const folder = context.mailQuery?.folder ?? DEFAULT_MAIL_FOLDER;
-        const search = context.mailQuery?.search ?? null;
-        const mailbox = Object.hasOwn(FOLDER_MAILBOXES, folder) ? FOLDER_MAILBOXES[folder] : undefined;
-        if (mailbox === undefined) throw resourceError('mail folder is not supported', 'MAIL_FOLDER_UNSUPPORTED');
         let status: { readonly exists: number };
         try {
           status = await client.select(mailbox);
@@ -116,16 +121,19 @@ export function createProductionApiResources({
           }
           throw error;
         }
-        let summaries: readonly ImapMessageSummary[];
-        if (status.exists === 0) summaries = [];
-        else if (search !== null) summaries = await client.searchSummaries(search, mailPageSize);
-        else summaries = await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
+        let found: readonly ImapMessageSummary[];
+        if (status.exists === 0) found = [];
+        else if (search !== null) found = await client.searchSummaries(search, mailPageSize);
+        else found = await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
+        const summaries = starred
+          ? found.filter((summary) => summary.flags.some((flag) => flag.toLowerCase() === '\\flagged'))
+          : found;
         return {
           folder,
           total: status.exists,
           search,
           messages: summaries.map((summary) => ({
-            id: folder === DEFAULT_MAIL_FOLDER ? String(summary.uid) : `${folder}:${summary.uid}`,
+            id: `${idPrefix}${summary.uid}`,
             uid: summary.uid,
             folder,
             from: summary.from,
@@ -206,13 +214,18 @@ export function createProductionApiResources({
       };
     },
 
-    async discovery(scope) {
+    async discovery(scope, context) {
       if (discoveryContract === undefined) throw resourceError('discovery contract is not configured', 'DISCOVERY_UNAVAILABLE');
       // Throws when the contract belongs to another tenant, so no cross-tenant document is ever returned.
       const document = buildDiscoveryDocument(discoveryContract, { tenantId: scope.tenantId });
+      const services = Object.entries(record(document.services))
+        .filter(([name]) => context.discoveryService === undefined || name === context.discoveryService)
+        .map(([name, endpoint]) => ({ name, ...record(endpoint) }));
       return {
         domain: document.domain,
-        services: Object.entries(record(document.services)).map(([name, endpoint]) => ({ name, ...record(endpoint) })),
+        services,
+        // The per-service check answers "is this service published for the tenant".
+        ...(context.discoveryService === undefined ? {} : { available: services.length > 0 }),
       };
     },
   };
