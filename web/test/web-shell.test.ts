@@ -24,11 +24,14 @@ type AppModule = {
   readonly formatMessageTime: (message: unknown, userTimeZone: string, locale?: string) => string;
   readonly parseRealtimeMetadata: (value: unknown) => Record<string, string> | undefined;
   readonly readAuthenticatedSession: (payload: unknown) => { readonly user: { readonly email: string } } | undefined;
+  readonly requestLogout: (api: { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> }) => Promise<boolean>;
   readonly renderAuthenticationView: (documentRef: DocumentLike, authenticated: boolean) => string;
   readonly createApiClient: (options: Record<string, unknown>) => { request: (path: string, options?: Record<string, unknown>) => Promise<unknown> };
   readonly readDiscoveryService: (payload: unknown, service: 'caldav' | 'carddav') => 'available' | 'unavailable' | 'invalid';
+  readonly readRecoveryOptions: (challenge: unknown) => { totpOutstanding: boolean; recoverable: boolean; recoveryOnly: boolean };
   readonly buildWebConfig: (documentRef: DocumentLike) => Record<string, string>;
   readonly createEventStream: (options: Record<string, unknown>) => { close: () => void };
+  readonly createWebApplication: (documentRef: unknown, windowRef: unknown, injected: Record<string, unknown>) => { start: () => Promise<unknown> };
 };
 
 const webDirectory = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -180,6 +183,92 @@ await assert.rejects(
   { message: 'Request failed with HTTP 503', status: 503, code: '' },
 );
 
+// Logout must be confirmed by the server. A fake server keeps the session state for the checks.
+let serverSessionActive = true;
+let logoutMode: 'network-error' | 'server-error' | 'ok' = 'network-error';
+const logoutFetch: FetchLike = async (url) => {
+  const respond = (status: number, body: unknown): FetchResponse => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name === 'content-type' ? 'application/json' : null },
+    json: async () => body,
+  });
+  if (url === '/api/session/logout') {
+    if (logoutMode === 'network-error') throw new TypeError('network down');
+    if (logoutMode === 'server-error') return respond(500, { error: { code: 'INTERNAL', message: 'failed' } });
+    const wasActive = serverSessionActive;
+    serverSessionActive = false;
+    return wasActive ? respond(200, { authenticated: false }) : respond(401, { error: { code: 'UNAUTHORIZED', message: 'No session' } });
+  }
+  return serverSessionActive
+    ? respond(200, { user: { email: 'alice@gulogulo.test' }, csrfToken })
+    : respond(401, { error: { code: 'UNAUTHORIZED', message: 'No session' } });
+};
+const logoutApi = app.createApiClient({ fetchFn: logoutFetch, documentRef: fakeDocument, config: { apiBase: '/api' } });
+assert.equal(await app.requestLogout(logoutApi), false, 'a network failure must not confirm the logout');
+assert.equal(serverSessionActive, true);
+assert.ok((await logoutApi.request('/session') as { user?: unknown }).user, 'reload after a failed logout restores the session');
+logoutMode = 'server-error';
+assert.equal(await app.requestLogout(logoutApi), false, 'a server error must not confirm the logout');
+assert.equal(serverSessionActive, true);
+logoutMode = 'ok';
+assert.equal(await app.requestLogout(logoutApi), true, 'a successful retry confirms the logout');
+assert.equal(serverSessionActive, false);
+await assert.rejects(() => logoutApi.request('/session'), (error: unknown) => (error as { status?: number }).status === 401);
+assert.equal(await app.requestLogout(logoutApi), true, 'HTTP 401 means that no session exists');
+
+// An expired CSRF token must be refreshed through GET /session before one more logout request.
+function createCsrfLogoutCase(options: { logoutAlwaysRejected?: boolean; sessionNetworkError?: boolean; logoutStatus?: number; logoutCode?: string } = {}) {
+  const expiredToken = 'E'.repeat(43);
+  const meta: ElementLike = { content: expiredToken };
+  const urls: string[] = [];
+  const state = { sessionActive: true };
+  const respond = (status: number, body: unknown): FetchResponse => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name === 'content-type' ? 'application/json' : null },
+    json: async () => body,
+  });
+  const fetchFn: FetchLike = async (url, fetchOptions) => {
+    urls.push(url);
+    if (url === '/api/session/logout') {
+      const sent = (fetchOptions.headers as { get: (name: string) => string | null }).get('x-csrf-token');
+      if (options.logoutStatus !== undefined) return respond(options.logoutStatus, { error: { code: options.logoutCode ?? 'OTHER', message: 'rejected' } });
+      if (options.logoutAlwaysRejected || sent !== csrfToken) return respond(403, { error: { code: 'CSRF_INVALID', message: 'The request could not be verified.' } });
+      state.sessionActive = false;
+      return respond(200, { authenticated: false });
+    }
+    if (options.sessionNetworkError) throw new TypeError('network down');
+    return respond(200, { user: { email: 'alice@gulogulo.test' }, csrfToken });
+  };
+  const csrfApi = app.createApiClient({
+    fetchFn,
+    documentRef: { body: { dataset: {} }, querySelector: (selector: string) => selector === 'meta[name="csrf-token"]' ? meta : null },
+    config: { apiBase: '/api' },
+  });
+  return { csrfApi, urls, state };
+}
+
+const expiredCase = createCsrfLogoutCase();
+assert.equal(await app.requestLogout(expiredCase.csrfApi), true, 'an expired CSRF token is refreshed and the logout is sent again');
+assert.equal(expiredCase.state.sessionActive, false);
+assert.deepEqual(expiredCase.urls, ['/api/session/logout', '/api/session', '/api/session/logout']);
+
+const rejectedCase = createCsrfLogoutCase({ logoutAlwaysRejected: true });
+assert.equal(await app.requestLogout(rejectedCase.csrfApi), false, 'a repeated CSRF rejection does not confirm the logout');
+assert.equal(rejectedCase.state.sessionActive, true);
+assert.equal(rejectedCase.urls.filter((url) => url === '/api/session/logout').length, 2);
+
+const refreshFailureCase = createCsrfLogoutCase({ sessionNetworkError: true });
+assert.equal(await app.requestLogout(refreshFailureCase.csrfApi), false, 'a failed token refresh does not confirm the logout');
+assert.equal(refreshFailureCase.state.sessionActive, true);
+
+for (const variant of [{ logoutStatus: 500, logoutCode: 'INTERNAL' }, { logoutStatus: 403, logoutCode: 'FORBIDDEN' }]) {
+  const otherCase = createCsrfLogoutCase(variant);
+  assert.equal(await app.requestLogout(otherCase.csrfApi), false);
+  assert.deepEqual(otherCase.urls, ['/api/session/logout'], 'other errors do not refresh the token');
+}
+
 const config = app.buildWebConfig({
   body: { dataset: {
     apiBase: '/api',
@@ -210,6 +299,16 @@ for (const invalidPayload of [null, [], 'text', 7, {}, { services: 'caldav' }, {
   assert.equal(app.readDiscoveryService(invalidPayload, 'caldav'), 'invalid');
 }
 
+const key = (enrolled: boolean, satisfied = false) => ({ type: 'webauthn', required: true, enrolled, satisfied });
+const authenticator = (enrolled: boolean, satisfied = false) => ({ type: 'totp', required: true, enrolled, satisfied });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [key(false)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true), key(true)] }), { totpOutstanding: true, recoverable: true, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: true, factors: [authenticator(true, true), key(true)] }), { totpOutstanding: false, recoverable: true, recoveryOnly: true });
+assert.deepEqual(app.readRecoveryOptions({ recoveryAvailable: false, factors: [key(true)] }), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+assert.deepEqual(app.readRecoveryOptions(null), { totpOutstanding: false, recoverable: false, recoveryOnly: false });
+
 const defaultHtml = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 assert.match(defaultHtml, /data-caldav-discovery-path="\/discovery"/);
 assert.match(defaultHtml, /data-carddav-discovery-path="\/discovery"/);
@@ -230,6 +329,62 @@ const discoveryApi = app.createApiClient({
 });
 await assert.rejects(() => discoveryApi.request(config.caldavDiscoveryPath), { status: 503 });
 assert.deepEqual(discoveryCalls, ['/api/discovery']);
+
+// DOM test: click both discovery controls and check the states and the manual configuration help.
+class FakeButton {
+  disabled = false;
+  dataset: Record<string, string> = {};
+  textContent = '';
+  readonly listeners = new Map<string, () => void>();
+  addEventListener(name: string, listener: () => void): void { this.listeners.set(name, listener); }
+  click(): void { this.listeners.get('click')?.(); }
+}
+(globalThis as Record<string, unknown>).HTMLButtonElement = FakeButton;
+
+type DiscoveryScenario = { readonly label: string; readonly respond: (service: 'caldav' | 'carddav') => Promise<unknown>; readonly state: string; readonly text: RegExp };
+const discoveryScenarios: readonly DiscoveryScenario[] = [
+  { label: 'supported', respond: async (service) => ({ domain: 'gulogulo.test', services: [{ name: service, host: 'dav.gulogulo.test', port: 443 }] }), state: 'ready', text: /discovery is available\./ },
+  { label: 'missing service', respond: async () => ({ services: [{ name: 'imap', host: 'mail.gulogulo.test', port: 993 }] }), state: 'error', text: /the server does not offer/ },
+  { label: 'invalid response', respond: async () => ({ available: true }), state: 'error', text: /invalid response/ },
+  { label: 'unavailable backend', respond: async () => { throw Object.assign(new Error('unavailable'), { status: 503 }); }, state: 'error', text: /unavailable right now/ },
+];
+for (const view of ['calendar', 'contacts'] as const) {
+  const service = view === 'calendar' ? 'caldav' : 'carddav';
+  for (const scenario of discoveryScenarios) {
+    const label = `${view} ${scenario.label}`;
+    const elements: Record<string, FakeButton> = {};
+    for (const id of ['discovery-status', 'manual-status', 'discovery-button']) elements[`#${view}-${id}`] = new FakeButton();
+    const manual = elements[`#${view}-manual-status`];
+    manual.dataset.configState = 'not-connected';
+    manual.textContent = 'Manual configuration fallback is not connected in this browser shell.';
+    const requested: string[] = [];
+    const domApplication = app.createWebApplication(
+      { body: { dataset: {} }, querySelector: (selector: string) => elements[selector] ?? null, querySelectorAll: () => [] },
+      { fetch: async () => { throw new TypeError('offline'); }, Intl },
+      {
+        api: {
+          request: async (path: string) => {
+            requested.push(path);
+            if (path !== '/discovery') throw Object.assign(new Error('no session'), { status: 401 });
+            return scenario.respond(service);
+          },
+        },
+      },
+    );
+    await domApplication.start();
+    const button = elements[`#${view}-discovery-button`];
+    button.click();
+    assert.equal(button.disabled, true, `${label}: the control is disabled during the check`);
+    await new Promise((done) => setImmediate(done));
+    assert.deepEqual(requested.filter((path) => path !== '/session'), ['/discovery'], `${label}: one request to the server discovery path`);
+    assert.equal(button.disabled, false, `${label}: the control is enabled again`);
+    const status = elements[`#${view}-discovery-status`];
+    assert.equal(status.dataset.state, scenario.state, `${label}: status state`);
+    assert.match(status.textContent, scenario.text, `${label}: status text`);
+    assert.equal(manual.dataset.configState, 'manual-fallback', `${label}: manual configuration help is shown`);
+    assert.match(manual.textContent, /Manual configuration remains/, `${label}: manual configuration help text`);
+  }
+}
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -285,6 +440,8 @@ assert.match(html, /src="\.\.\/assets\/gulo-gulo-calendar-mail\.png"/);
 assert.match(html, /width="128"[\s\S]*height="128"/);
 assert.ok(html.indexOf('id="login-form"') < html.indexOf('class="login-art"'), 'the login form must remain first in DOM order');
 assert.match(html, /id="app-shell" hidden/);
+assert.match(html, /id="logout-pending"[\s\S]*?hidden>/);
+assert.match(html, /id="logout-retry"/);
 assert.match(html, /aria-live="polite"/);
 assert.match(html, /type="module"/);
 assert.match(html, /data-view="calendar"/);
