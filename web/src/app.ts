@@ -881,6 +881,8 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
       state.eventStreamConnected = connected;
       // Skip until the IMAP IDLE probe has answered; it applies the timer itself.
       if (state.imapIdleAvailable !== undefined) applyMailAutoRefresh();
+      // The server does not replay events missed while the stream was closed.
+      if (connected && state.imapIdleAvailable !== undefined) void loadFolder(state.activeFolder);
     }
     if (!connectionState) return;
     const labels = { connected: 'Live updates connected', error: 'Live updates unavailable', unsupported: 'Live updates unavailable' };
