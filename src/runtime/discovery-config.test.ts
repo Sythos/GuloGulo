@@ -180,3 +180,13 @@ test('the derived contract keeps pop3s off by default and follows the mail setti
   assert.equal(resolved.discoveryContract.services.imap.host, 'acme.example');
   assert.equal(resolved.discoveryContract.services.smtp.tlsMode, 'starttls');
 });
+
+test('the derived contract selects the SMTP port that matches the TLS mode', () => {
+  const base = { GULOGULO_TENANT_ID: 'acme.example', GULOGULO_TENANT_DOMAIN: 'acme.example', GULOGULO_MAIL_SMTP_SUBMISSION_PORT: '2587', GULOGULO_MAIL_SMTP_IMPLICIT_TLS_PORT: '2465' };
+  const implicit = resolveDiscoveryFromConfig(configFor({ ...base, GULOGULO_MAIL_SMTP_SUBMISSION_TLS: 'implicit' }));
+  assert.ok(implicit !== undefined);
+  assert.deepEqual([implicit.discoveryContract.services.smtp.port, implicit.discoveryContract.services.smtp.tlsMode], [2465, 'implicit']);
+  const starttls = resolveDiscoveryFromConfig(configFor({ ...base, GULOGULO_MAIL_SMTP_SUBMISSION_TLS: 'starttls' }));
+  assert.ok(starttls !== undefined);
+  assert.deepEqual([starttls.discoveryContract.services.smtp.port, starttls.discoveryContract.services.smtp.tlsMode], [2587, 'starttls']);
+});

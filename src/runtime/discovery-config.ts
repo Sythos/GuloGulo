@@ -22,6 +22,7 @@ interface DiscoveryConfigurationInput {
     readonly imapsPort?: number;
     readonly smtpSubmissionPort?: number;
     readonly smtpSubmissionTls?: string;
+    readonly smtpImplicitTlsPort?: number;
     readonly pop3sEnabled?: boolean;
   };
 }
@@ -67,6 +68,8 @@ export function resolveDiscoveryFromConfig(config: DiscoveryConfigurationInput |
     throw discoveryConfigError('tenant.publicOrigin must be a valid HTTPS origin', error);
   }
   const mailHost = tenant?.mailHost ?? domain;
+  const smtpTlsMode = mail.smtpSubmissionTls ?? 'starttls';
+  const smtpPort = smtpTlsMode === 'implicit' ? (mail.smtpImplicitTlsPort ?? 465) : (mail.smtpSubmissionPort ?? 587);
   const davEndpoint = { host: parsedOrigin.hostname, port: parsedOrigin.port === '' ? 443 : Number(parsedOrigin.port) };
 
   try {
@@ -76,7 +79,7 @@ export function resolveDiscoveryFromConfig(config: DiscoveryConfigurationInput |
       origin,
       services: {
         imap: { host: mailHost, port: mail.imapsPort ?? 993, tlsMode: 'implicit' },
-        smtp: { host: mailHost, port: mail.smtpSubmissionPort ?? 587, tlsMode: mail.smtpSubmissionTls ?? 'starttls' },
+        smtp: { host: mailHost, port: smtpPort, tlsMode: smtpTlsMode },
         pop3s: { enabled: mail.pop3sEnabled === true, host: mailHost },
         caldav: davEndpoint,
         carddav: davEndpoint,
