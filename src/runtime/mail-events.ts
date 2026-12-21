@@ -54,6 +54,11 @@ export async function openMailEventStream(options: MailEventStreamOptions): Prom
 
   function write(chunk: string): void {
     if (!opened || closed || response.writableEnded || response.destroyed) return;
+    // Heartbeats and events both pass here, so an expired session ends the stream.
+    if (!options.isActive()) {
+      close();
+      return;
+    }
     response.write(chunk);
   }
 
