@@ -135,7 +135,7 @@ function writeRecord(stream: LogStream, record: unknown) {
 export function createLogger({
   serviceName = 'gulogulo-runtime',
   environment = 'development',
-  version = '0.1.9',
+  version = '0.1.10',
   build = 'development',
   output = process.stdout,
   errorOutput = process.stderr,

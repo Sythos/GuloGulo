@@ -20,7 +20,7 @@ function loggerOptions(config: ReturnType<typeof loadConfig>) {
   const contract = config?.contract ?? config ?? {};
   return {
     ...config,
-    version: contract.buildVersion ?? config?.buildVersion ?? '0.1.9',
+    version: contract.buildVersion ?? config?.buildVersion ?? '0.1.10',
     build: contract.buildDigest ?? config?.buildDigest ?? 'development',
   };
 }
