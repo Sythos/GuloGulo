@@ -74,6 +74,29 @@ function fileSignature(file: string): string | null {
 }
 
 /**
+ * Make a rename durable. Some platforms cannot open a directory; they do not
+ * need or support this step, so only those errors are ignored.
+ */
+function syncDirectory(directory: string): void {
+  let handle: number;
+  try {
+    handle = openSync(directory, 'r');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EISDIR' || code === 'EPERM' || code === 'EACCES') return;
+    throw error;
+  }
+  try {
+    fsyncSync(handle);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EINVAL' && code !== 'EPERM' && code !== 'ENOTSUP') throw error;
+  } finally {
+    closeSync(handle);
+  }
+}
+
+/**
  * Write-through cache over one JSON state file. Every read first checks whether
  * another process changed the file. Every write goes to disk (temporary file,
  * `fsync`, atomic rename) before the call returns. Any read or write error
@@ -134,15 +157,22 @@ export function createDurableFactorStore<T extends { factorId: string }>({
   function persist(): void {
     const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
     try {
-      const payload = JSON.stringify({ version: STATE_VERSION, factors: [...cache.values()].map((record) => codec.encode(record)) });
+      const payload = Buffer.from(JSON.stringify({ version: STATE_VERSION, factors: [...cache.values()].map((record) => codec.encode(record)) }), 'utf8');
       const handle = openSync(temporary, 'wx', FILE_MODE);
       try {
-        writeSync(handle, payload);
+        // A write can be short. Repeat until the whole payload is written.
+        let offset = 0;
+        while (offset < payload.length) {
+          const written = writeSync(handle, payload, offset, payload.length - offset);
+          if (written <= 0) throw new Error('Short write');
+          offset += written;
+        }
         fsyncSync(handle);
       } finally {
         closeSync(handle);
       }
       renameSync(temporary, file);
+      syncDirectory(dirname(file));
       signature = fileSignature(file);
     } catch {
       try { unlinkSync(temporary); } catch { /* The temporary file may not exist. */ }
