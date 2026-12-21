@@ -14,7 +14,7 @@ import test from 'node:test';
 
 import { createDiscoveryContract } from '../core/dav/discovery/index.ts';
 import { imapClientError } from '../core/mail/imap-client.ts';
-import type { ImapClient, ImapIdleSession, ImapMailboxStatus, ImapMessageSummary } from '../core/mail/imap-client.ts';
+import type { ImapClient, ImapIdleEventHandler, ImapIdleSession, ImapMailboxStatus, ImapMessageSummary } from '../core/mail/imap-client.ts';
 import type { DavStore } from '../platform/contract/platform-adapter.ts';
 import { createLogger } from './logger.js';
 import { startServer, stopServer } from './server.js';
@@ -56,6 +56,7 @@ class FakeImapClient implements ImapClient {
   static logins: string[] = [];
   static selected: string[] = [];
   static selectError: Error | null = null;
+  static idleEvents: ImapIdleEventHandler[] = [];
   private mailbox: ImapMessageSummary[] = [];
   private user = '';
   async connect(): Promise<void> { if (FakeImapClient.connectError !== null) throw FakeImapClient.connectError; }
@@ -83,7 +84,10 @@ class FakeImapClient implements ImapClient {
   }
   async fetchMessage(): Promise<null> { return null; }
   async moveMessage(): Promise<void> {}
-  async idle(): Promise<ImapIdleSession> { return { stop: async () => {} }; }
+  async idle(onEvent: ImapIdleEventHandler): Promise<ImapIdleSession> {
+    FakeImapClient.idleEvents.push(onEvent);
+    return { stop: async () => {} };
+  }
   async logout(): Promise<void> {}
   close(): void {}
 }
@@ -238,6 +242,7 @@ async function withRuntime(options: { davStore?: DavStore }, run: (runtime: Test
   FakeImapClient.selectError = null;
   FakeImapClient.logins = [];
   FakeImapClient.selected = [];
+  FakeImapClient.idleEvents = [];
   const runtime = createTestRuntime(options);
   await startServer(runtime);
   try {
@@ -537,22 +542,75 @@ test('browser folder, search and discovery routes keep the same session and tena
   });
 });
 
-test('browser realtime fallback: no event stream route, idle status tells the browser to poll', async () => {
+test('browser realtime: the event stream route opens for the signed-in user and idle status uses the same mail client', async () => {
+  const app = await loadBrowserApp();
+  const config = await browserConfig(app);
+  const { store } = createFakeDavStore();
+  await withRuntime({ davStore: store }, async (runtime) => {
+    // Without a session the browser gets a 401 and falls back to timed refresh.
+    assert.equal((await requestJson(runtime, config.eventsPath, { headers: { accept: 'text/event-stream' } })).statusCode, 401);
+
+    const cookie = await login(runtime, 'alice@acme.example');
+    const address = runtime.server.address() as AddressInfo;
+    const chunks = await new Promise<string>((resolveChunks, reject) => {
+      const handle = request({ host: address.address, port: address.port, path: config.eventsPath, headers: { cookie, accept: 'text/event-stream' } }, (response) => {
+        assert.equal(response.statusCode, 200);
+        assert.ok(String(response.headers['content-type']).includes('text/event-stream'));
+        let received = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          received += chunk;
+          if (received.includes('event: mail.new')) { handle.destroy(); resolveChunks(received); }
+        });
+        // The stream is open: the fake mail server reports a new message.
+        assert.equal(FakeImapClient.idleEvents.length, 1);
+        FakeImapClient.idleEvents[0]({ kind: 'exists', sequence: 3 });
+      });
+      handle.on('error', (error) => { if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(error); });
+      handle.end();
+    });
+    assert.ok(chunks.includes('"eventType":"mail.new"'));
+    assert.equal(FakeImapClient.logins.at(-1), 'alice@acme.example');
+    assert.equal(/alice-secret|bob-secret|eve-secret/u.test(chunks), false);
+
+    // The capability probe that the polling fallback reads uses the same injected mail client.
+    const api = browserApi(app, config, runtime, cookie);
+    const idle = await api.request('/mail/idle-status');
+    assert.equal(idle.imapIdleAvailable, true);
+  });
+});
+
+test('browser realtime fallback: a mail server without live updates answers 503 and the browser keeps polling', async () => {
   const app = await loadBrowserApp();
   const config = await browserConfig(app);
   const { store } = createFakeDavStore();
   await withRuntime({ davStore: store }, async (runtime) => {
     const cookie = await login(runtime, 'alice@acme.example');
-    // The server has no event stream: EventSource gets a non-event-stream answer, reports an error
-    // and the browser shows "Live updates unavailable".
+    FakeImapClient.connectError = new Error('mail server down');
     const stream = await requestJson(runtime, config.eventsPath, { headers: { cookie, accept: 'text/event-stream' } });
-    assert.notEqual(stream.statusCode, 200);
+    assert.equal(stream.statusCode, 503);
     assert.equal(String(stream.headers['content-type'] ?? '').includes('text/event-stream'), false);
+    assert.equal(jsonObject(stream.body.error).code, 'EVENTS_UNAVAILABLE');
 
-    // The fallback is the capability probe plus timed refresh.
     const api = browserApi(app, config, runtime, cookie);
     const idle = await api.request('/mail/idle-status');
-    assert.equal(typeof idle.imapIdleAvailable, 'boolean');
+    assert.equal(idle.imapIdleAvailable, false);
+  });
+});
+
+test('a route that is renamed on one side only makes the request contract fail', async () => {
+  const app = await loadBrowserApp();
+  const config = await browserConfig(app);
+  const { store } = createFakeDavStore();
+  await withRuntime({ davStore: store }, async (runtime) => {
+    const cookie = await login(runtime, 'alice@acme.example');
+    // The same checks as the contract test above pass with the real paths ...
+    const good = browserApi(app, config, runtime, cookie);
+    assert.equal(jsonArray((await good.request(config.calendarPath)).events).length > 0, true);
+    // ... and fail when the browser asks for a path that the server does not serve.
+    for (const key of ['calendarPath', 'contactsPath', 'caldavDiscoveryPath', 'carddavDiscoveryPath'] as const) {
+      await assert.rejects(good.request(`${config[key]}-renamed`), key);
+    }
   });
 });
 
