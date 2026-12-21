@@ -46,28 +46,38 @@ const MAILBOXES: Record<string, ImapMessageSummary[]> = {
   'eve@other.example': [summary(1, 'eve-secret-subject')],
 };
 
-const SENT_MAILBOXES: Record<string, ImapMessageSummary[]> = {
-  'alice@acme.example': [summary(1, 'alice sent subject')],
+// Extra folders per user. A folder that is absent here does not exist on the fake server (SELECT is rejected).
+const FOLDERS: Record<string, Record<string, ImapMessageSummary[]>> = {
+  'alice@acme.example': { Sent: [summary(1, 'alice sent report'), summary(2, 'alice sent invoice')], Trash: [] },
 };
 
 class FakeImapClient implements ImapClient {
   static connectError: Error | null = null;
   static logins: string[] = [];
   static selected: string[] = [];
+  static selectError: Error | null = null;
   static idleEvents: ImapIdleEventHandler[] = [];
-  private username = '';
   private mailbox: ImapMessageSummary[] = [];
+  private user = '';
   async connect(): Promise<void> { if (FakeImapClient.connectError !== null) throw FakeImapClient.connectError; }
   async login(username: string, password: string): Promise<void> {
     FakeImapClient.logins.push(username);
     if (PASSWORDS[username] !== password) throw imapClientError('authentication failed', 'AUTHENTICATION_FAILED');
-    this.username = username;
+    this.user = username;
     this.mailbox = MAILBOXES[username] ?? [];
   }
-  async select(mailbox: string): Promise<ImapMailboxStatus> {
-    FakeImapClient.selected.push(mailbox);
-    this.mailbox = (mailbox === 'Sent' ? SENT_MAILBOXES[this.username] : MAILBOXES[this.username]) ?? [];
+  async select(name: string): Promise<ImapMailboxStatus> {
+    FakeImapClient.selected.push(name);
+    if (FakeImapClient.selectError !== null) throw FakeImapClient.selectError;
+    if (name !== 'INBOX') {
+      const folder = FOLDERS[this.user]?.[name];
+      if (folder === undefined) throw imapClientError('command failed: NO [NONEXISTENT] Mailbox does not exist', 'COMMAND_REJECTED', 'NONEXISTENT');
+      this.mailbox = folder;
+    }
     return { exists: this.mailbox.length, uidNext: null };
+  }
+  async searchSummaries(text: string, limit: number): Promise<readonly ImapMessageSummary[]> {
+    return this.mailbox.filter((message) => message.subject.toLowerCase().includes(text.toLowerCase())).sort((a, b) => b.sequence - a.sequence).slice(0, limit);
   }
   async fetchSummaries(first: number, last: number): Promise<readonly ImapMessageSummary[]> {
     return this.mailbox.filter((message) => message.sequence >= first && message.sequence <= last).sort((a, b) => b.sequence - a.sequence);
@@ -229,6 +239,7 @@ async function login(runtime: TestRuntime, email: string): Promise<string> {
 
 async function withRuntime(options: { davStore?: DavStore }, run: (runtime: TestRuntime) => Promise<void>): Promise<void> {
   FakeImapClient.connectError = null;
+  FakeImapClient.selectError = null;
   FakeImapClient.logins = [];
   FakeImapClient.selected = [];
   FakeImapClient.idleEvents = [];
@@ -273,6 +284,108 @@ test('production wiring returns the signed-in user\'s real mail, calendar and co
     }
     assert.ok(actors.length > 0);
     assert.ok(actors.every((actor) => actor.tenantId === 'acme' && actor.userId === 'alice' && actor.domain === 'acme.example'));
+  });
+});
+
+test('mail list selects the requested folder and searches only inside it', async () => {
+  await withRuntime({}, async (runtime) => {
+    const cookie = await login(runtime, 'alice@acme.example');
+    const subjects = (response: { body: Record<string, unknown> }) => jsonArray(response.body.messages).map((message) => jsonObject(message).subject);
+    const headers = { cookie };
+
+    // Sign-in default and an explicit inbox request return INBOX.
+    FakeImapClient.selected = [];
+    const inbox = await requestJson(runtime, '/api/mail/messages?folder=inbox', { headers });
+    assert.equal(inbox.statusCode, 200);
+    assert.equal(jsonObject(inbox.body.data).folder, 'inbox');
+    assert.deepEqual(subjects(inbox), ['alice newest', 'alice-secret-subject']);
+    assert.deepEqual(FakeImapClient.selected, ['INBOX']);
+
+    // Another folder returns that folder, with ids the message detail route accepts.
+    const sent = await requestJson(runtime, '/api/mail/messages?folder=sent', { headers });
+    assert.equal(sent.statusCode, 200);
+    assert.equal(jsonObject(sent.body.data).folder, 'sent');
+    assert.deepEqual(subjects(sent), ['alice sent invoice', 'alice sent report']);
+    assert.equal(jsonObject(jsonArray(sent.body.messages)[0]).id, 'sent:2');
+    assert.equal(jsonObject(jsonArray(sent.body.messages)[0]).folder, 'sent');
+
+    // An empty folder and a folder the server has not created yet are empty lists, not INBOX.
+    for (const folder of ['trash', 'drafts']) {
+      const empty = await requestJson(runtime, `/api/mail/messages?folder=${folder}`, { headers });
+      assert.equal(empty.statusCode, 200, folder);
+      assert.deepEqual(jsonArray(empty.body.messages), [], folder);
+      assert.equal(jsonObject(empty.body.data).folder, folder);
+    }
+
+    // Search matches inside the selected folder only.
+    const found = await requestJson(runtime, '/api/mail/messages?folder=sent&q=INVOICE', { headers });
+    assert.deepEqual(subjects(found), ['alice sent invoice']);
+    assert.equal(jsonObject(found.body.data).search, 'INVOICE');
+    const inboxFound = await requestJson(runtime, '/api/mail/messages?q=secret', { headers });
+    assert.deepEqual(subjects(inboxFound), ['alice-secret-subject']);
+    const none = await requestJson(runtime, '/api/mail/messages?q=no-such-text', { headers });
+    assert.equal(none.statusCode, 200);
+    assert.deepEqual(jsonArray(none.body.messages), []);
+
+    // Unknown folders and unsafe search text are rejected, never replaced by INBOX.
+    for (const query of ['folder=spam', 'folder=starred', 'folder=..%2Fetc', `q=${'a'.repeat(201)}`, 'q=a%0D%0Ab']) {
+      FakeImapClient.selected = [];
+      const rejected = await requestJson(runtime, `/api/mail/messages?${query}`, { headers });
+      assert.equal(rejected.statusCode, 400, query);
+      assert.equal(Object.hasOwn(rejected.body, 'messages'), false, query);
+      assert.deepEqual(FakeImapClient.selected, [], query);
+    }
+  });
+});
+
+test('mail folder and search stay inside the signed-in user and tenant', async () => {
+  await withRuntime({}, async (runtime) => {
+    const bob = await login(runtime, 'bob@acme.example');
+    // Bob has no Sent folder: Alice's Sent messages never appear for him.
+    const sent = await requestJson(runtime, '/api/mail/messages?folder=sent', { headers: { cookie: bob } });
+    assert.equal(sent.statusCode, 200);
+    assert.deepEqual(jsonArray(sent.body.messages), []);
+    const search = await requestJson(runtime, '/api/mail/messages?q=alice', { headers: { cookie: bob } });
+    assert.deepEqual(jsonArray(search.body.messages), []);
+    const eve = await login(runtime, 'eve@other.example');
+    const eveSearch = await requestJson(runtime, '/api/mail/messages?q=secret', { headers: { cookie: eve } });
+    assert.deepEqual(jsonArray(eveSearch.body.messages).map((message) => jsonObject(message).subject), ['eve-secret-subject']);
+    // A request without a session is rejected before any query is read.
+    assert.equal((await requestJson(runtime, '/api/mail/messages?folder=sent&q=invoice')).statusCode, 401);
+  });
+});
+
+test('mail folder and search report a backend error as 503', async () => {
+  await withRuntime({}, async (runtime) => {
+    const cookie = await login(runtime, 'alice@acme.example');
+    FakeImapClient.connectError = imapClientError('connection timed out', 'TIMEOUT');
+    for (const query of ['folder=sent', 'q=report']) {
+      const response = await requestJson(runtime, `/api/mail/messages?${query}`, { headers: { cookie } });
+      assert.equal(response.statusCode, 503, query);
+      assert.equal(jsonObject(response.body.error).code, 'RESOURCE_UNAVAILABLE');
+      assert.equal(Object.hasOwn(response.body, 'messages'), false);
+    }
+  });
+});
+
+test('a SELECT failure other than NONEXISTENT is a 503, never an empty folder', async () => {
+  await withRuntime({}, async (runtime) => {
+    const cookie = await login(runtime, 'alice@acme.example');
+    const failures = [
+      imapClientError('command failed: NO [SERVERBUG] Internal error occurred', 'COMMAND_REJECTED', 'SERVERBUG'),
+      imapClientError('command failed: NO [NOPERM] Access denied', 'COMMAND_REJECTED', 'NOPERM'),
+      imapClientError('command failed: NO Mailbox is unavailable', 'COMMAND_REJECTED'),
+    ];
+    for (const failure of failures) {
+      FakeImapClient.selectError = failure;
+      for (const query of ['folder=sent', 'folder=sent&q=report']) {
+        const response = await requestJson(runtime, `/api/mail/messages?${query}`, { headers: { cookie } });
+        assert.equal(response.statusCode, 503, `${failure.message} ${query}`);
+        assert.equal(jsonObject(response.body.error).code, 'RESOURCE_UNAVAILABLE');
+        assert.equal(Object.hasOwn(response.body, 'messages'), false);
+        assert.equal(response.raw.includes('SERVERBUG'), false);
+      }
+    }
   });
 });
 
@@ -390,9 +503,12 @@ test('browser requests for the inbox, folders, search, calendar, contacts and di
     const api = browserApi(app, config, runtime, await login(runtime, 'alice@acme.example'));
     const subjects = (payload: Record<string, unknown>) => jsonArray(payload.messages).map((message) => jsonObject(message).subject);
 
-    // The browser lists a folder with `/mail/folders/<folder>` and searches with `/mail/search?q=`.
+    // The browser lists a folder and searches with `/mail/messages?folder=<folder>&q=<text>`.
+    // The server also keeps the older `/mail/folders/<folder>` and `/mail/search?q=` routes.
+    assert.deepEqual(subjects(await api.request('/mail/messages?folder=inbox')), ['alice newest', 'alice-secret-subject']);
+    assert.deepEqual(subjects(await api.request('/mail/messages?folder=sent&q=invoice')), ['alice sent invoice']);
     assert.deepEqual(subjects(await api.request('/mail/folders/inbox')), ['alice newest', 'alice-secret-subject']);
-    assert.deepEqual(subjects(await api.request('/mail/folders/sent')), ['alice sent subject']);
+    assert.deepEqual(subjects(await api.request('/mail/folders/sent')), ['alice sent invoice', 'alice sent report']);
     assert.ok(FakeImapClient.selected.includes('Sent'));
     // Starred is the inbox filtered by the \Flagged flag, not a separate mailbox.
     assert.deepEqual(subjects(await api.request('/mail/folders/starred')), ['alice-secret-subject']);
@@ -503,7 +619,7 @@ test('a route that is renamed on one side only makes the request contract fail',
 
 test('web shell source builds the paths that this contract test sends', async () => {
   const source = await readFile(resolve(process.cwd(), 'web/src/app.ts'), 'utf8');
-  for (const fragment of ['`/mail/search?q=${encodeURIComponent(query)}`', '`/mail/folders/${encodeURIComponent(folder)}`', "'/mail/idle-status'"]) {
+  for (const fragment of ['`/mail/messages?${params.toString()}`', "'/mail/idle-status'"]) {
     assert.ok(source.includes(fragment), fragment);
   }
 });

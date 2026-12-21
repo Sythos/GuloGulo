@@ -78,6 +78,8 @@ export interface ImapClient {
   select(mailbox: string): Promise<ImapMailboxStatus>;
   /** FETCH UID/FLAGS/INTERNALDATE/ENVELOPE for the sequence-number range `first`..`last` of the selected mailbox, newest first. */
   fetchSummaries(first: number, last: number): Promise<readonly ImapMessageSummary[]>;
+  /** `SEARCH TEXT` in the selected mailbox, then the summaries of the newest `limit` matches, newest first. Resolves to an empty list when nothing matches. */
+  searchSummaries(text: string, limit: number): Promise<readonly ImapMessageSummary[]>;
   /** `UID FETCH` of one message from the selected mailbox without setting `\Seen`; resolves to null when the UID does not exist. */
   fetchMessage(uid: number, maxBytes: number): Promise<ImapFetchedMessage | null>;
   /** `UID MOVE` (RFC 6851) of one message from the selected mailbox, creating `destination` first when it does not exist yet. */
@@ -90,11 +92,16 @@ export interface ImapClient {
 
 interface CodedError extends Error {
   readonly code: string;
+  /** The bracketed response code of a tagged NO answer (RFC 5530), upper case, for example `NONEXISTENT`. */
+  readonly responseCode?: string;
 }
 
-function imapClientError(message: string, code = 'IMAP_CLIENT_ERROR'): CodedError {
+function imapClientError(message: string, code = 'IMAP_CLIENT_ERROR', responseCode?: string): CodedError {
   const error = new Error(`IMAP client error: ${message}`) as CodedError;
   Object.defineProperty(error, 'code', { configurable: true, enumerable: true, value: code, writable: false });
+  if (responseCode !== undefined) {
+    Object.defineProperty(error, 'responseCode', { configurable: true, enumerable: true, value: responseCode, writable: false });
+  }
   return error;
 }
 
@@ -104,6 +111,7 @@ const DEFAULT_IDLE_REFRESH_MS = 25 * 60_000;
 const CRLF = '\r\n';
 const UNSAFE_CONTROL_CHARS = /[\r\n\0]/u;
 const EXISTS_OR_EXPUNGE = /^\*\s+(\d+)\s+(EXISTS|EXPUNGE)\b/iu;
+const NO_RESPONSE_CODE = /^NO\s+\[([A-Z0-9-]+)(?:\s[^\]]*)?\]/iu;
 const UIDNEXT = /UIDNEXT\s+(\d+)/iu;
 const LITERAL_SUFFIX = /\{(\d+)\}$/u;
 const FETCH_FLAGS = /FLAGS\s+\(([^)]*)\)/iu;
@@ -361,7 +369,8 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
         const rest = line.slice(tag.length + 1);
         const status = rest.split(' ', 1)[0];
         if (status === 'OK') return untagged;
-        throw imapClientError(`command failed: ${rest}`, status === 'NO' ? 'COMMAND_REJECTED' : 'PROTOCOL_ERROR');
+        const responseCode = NO_RESPONSE_CODE.exec(rest)?.[1].toUpperCase();
+        throw imapClientError(`command failed: ${rest}`, status === 'NO' ? 'COMMAND_REJECTED' : 'PROTOCOL_ERROR', responseCode);
       }
       untagged.push(line);
       let current = line;
@@ -451,18 +460,39 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
     return Object.freeze({ exists, uidNext });
   }
 
-  async function fetchSummaries(first: number, last: number): Promise<readonly ImapMessageSummary[]> {
-    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first) {
-      throw imapClientError('fetch range is invalid', 'INVALID_INPUT');
-    }
+  async function fetchSummarySet(sequenceSet: string): Promise<readonly ImapMessageSummary[]> {
     const literals: string[] = [];
-    const untagged = await command(`FETCH ${first}:${last} (UID FLAGS INTERNALDATE ENVELOPE)`, literals);
+    const untagged = await command(`FETCH ${sequenceSet} (UID FLAGS INTERNALDATE ENVELOPE)`, literals);
     const summaries: ImapMessageSummary[] = [];
     for (const line of joinLiterals(untagged, literals)) {
       const summary = parseSummary(line);
       if (summary !== null) summaries.push(summary);
     }
     return Object.freeze(summaries.sort((a, b) => b.sequence - a.sequence));
+  }
+
+  async function fetchSummaries(first: number, last: number): Promise<readonly ImapMessageSummary[]> {
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first) {
+      throw imapClientError('fetch range is invalid', 'INVALID_INPUT');
+    }
+    return fetchSummarySet(`${first}:${last}`);
+  }
+
+  async function searchSummaries(text: string, limit: number): Promise<readonly ImapMessageSummary[]> {
+    assertSafeAtom(text, 'search text');
+    if (!Number.isSafeInteger(limit) || limit < 1) throw imapClientError('search limit is invalid', 'INVALID_INPUT');
+    const untagged = await command(`SEARCH CHARSET UTF-8 TEXT ${quotedString(text)}`);
+    const sequences: number[] = [];
+    for (const line of untagged) {
+      const match = /^\*\s+SEARCH\b(.*)$/iu.exec(line);
+      if (match === null) continue;
+      for (const token of match[1].split(/\s+/u)) {
+        if (/^\d+$/u.test(token)) sequences.push(Number(token));
+      }
+    }
+    if (sequences.length === 0) return Object.freeze([]);
+    const newest = sequences.sort((a, b) => b - a).slice(0, limit);
+    return fetchSummarySet(newest.join(','));
   }
 
   async function fetchMessage(uid: number, maxBytes: number): Promise<ImapFetchedMessage | null> {
@@ -587,7 +617,7 @@ export function createImapClient(options: ImapClientOptions): ImapClient {
     socket = null;
   }
 
-  return Object.freeze({ connect, login, select, fetchSummaries, fetchMessage, moveMessage, idle, logout, close });
+  return Object.freeze({ connect, login, select, fetchSummaries, searchSummaries, fetchMessage, moveMessage, idle, logout, close });
 }
 
 export { imapClientError };

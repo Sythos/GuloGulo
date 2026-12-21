@@ -1131,8 +1131,9 @@ function createWebApplication(documentRef = globalThis.document, windowRef: Brow
     setText('#active-folder-label', asString(record(FOLDER_LABELS)[folder], 'Mail') ?? 'Mail');
     if (listState) listState.textContent = 'Loading messages…';
     try {
-      const path = query ? `/mail/search?q=${encodeURIComponent(query)}` : `/mail/folders/${encodeURIComponent(folder)}`;
-      const payload = await api.request(path);
+      const params = new URLSearchParams({ folder });
+      if (query) params.set('q', query);
+      const payload = await api.request(`/mail/messages?${params.toString()}`);
       state.messages = mailMessages(payload.messages);
       renderMessages();
       announce('Messages updated.');

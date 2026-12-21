@@ -437,7 +437,7 @@ assert.equal(FakeEventSource.instances[0].closed, true);
     request: async (path: string) => {
       if (path === '/session') return { authenticated: true, csrfToken, user: { email: 'alice@acme.example' } };
       if (path === '/mail/idle-status') return { imapIdleAvailable: true };
-      if (path.startsWith('/mail/folders/')) { folderRequests.push(path); return { messages: inboxMessages }; }
+      if (path.startsWith('/mail/messages?')) { folderRequests.push(path); return { messages: inboxMessages }; }
       return {};
     },
   };
@@ -478,6 +478,7 @@ assert.equal(FakeEventSource.instances[0].closed, true);
   currentStream().emit('mail.new', '{"eventType":"mail.new","mailbox":"INBOX","sequence":2}');
   await settle();
   assert.equal(folderRequests.length, requestsBefore + 1);
+  assert.equal(folderRequests.at(-1), '/mail/messages?folder=inbox');
   assert.equal(application.state.messages.length, 2);
 
   // Logout closes the stream and the timer. A late event does not start a timer.
@@ -505,6 +506,12 @@ assert.equal(FakeEventSource.instances[0].closed, true);
 
 const html = await readFile(resolve(webDirectory, 'index.html'), 'utf8');
 const css = await readFile(resolve(webDirectory, 'styles.css'), 'utf8');
+// The mail list, folder and search requests must use the one route the production server serves.
+const appSource = await readFile(resolve(webDirectory, 'src/app.ts'), 'utf8');
+assert.match(appSource, /api\.request\(`\/mail\/messages\?\$\{params\.toString\(\)\}`\)/);
+assert.equal(appSource.includes('/mail/search'), false);
+assert.equal(appSource.includes('/mail/folders/'), false);
+assert.match(html, /data-folder="starred" disabled aria-disabled="true"/);
 assert.match(html, /Content-Security-Policy/);
 assert.match(html, /id="login-form"/);
 assert.match(html, /name="email"/);

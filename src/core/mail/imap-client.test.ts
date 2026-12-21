@@ -91,6 +91,26 @@ test('moveMessage creates the destination if needed and issues UID MOVE', async 
   assert.deepEqual(seen, ['CREATE "Archive"', 'UID MOVE 7 "Archive"']);
 });
 
+test('a rejected SELECT carries the bracketed response code and nothing taken from the text', async () => {
+  const answers = ['NO [NONEXISTENT] Mailbox does not exist', 'NO [serverbug] Internal error occurred', 'NO Mailbox is NONEXISTENT'];
+  let next = 0;
+  await withServer((line, write) => {
+    const tag = line.split(' ')[0];
+    write(`${tag} ${answers[next]}\r\n`);
+  }, async (port) => {
+    const client = createImapClient({ host: '127.0.0.1', port, tls: false });
+    await client.connect();
+    await assert.rejects(client.select('Sent'), { code: 'COMMAND_REJECTED', responseCode: 'NONEXISTENT' });
+    next = 1;
+    await assert.rejects(client.select('Sent'), { code: 'COMMAND_REJECTED', responseCode: 'SERVERBUG' });
+    next = 2;
+    await assert.rejects(client.select('Sent'), (error: Error & { responseCode?: string }) => (
+      (error as { code?: string }).code === 'COMMAND_REJECTED' && error.responseCode === undefined
+    ));
+    client.close();
+  });
+});
+
 function serveIdle(line: string, write: (text: string) => void): void {
   const [tag, verb] = line.split(' ');
   if (verb === 'IDLE') write('+ idling\r\n');

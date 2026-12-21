@@ -26,6 +26,7 @@ class FakeImapClient implements ImapClient {
   async moveMessage(): Promise<void> {}
   async select(mailbox: string): Promise<ImapMailboxStatus> { this.calls.push(`select:${mailbox}`); if (this.behavior.selectError) throw this.behavior.selectError; return { exists: 0, uidNext: null }; }
   async fetchSummaries(): Promise<[]> { return []; }
+  async searchSummaries(): Promise<[]> { return []; }
   async idle(): Promise<ImapIdleSession> {
     this.calls.push('idle');
     if (this.behavior.idleError) throw this.behavior.idleError;

@@ -11,7 +11,7 @@ import { createImapClient } from './imap-client.ts';
 
 // A tiny scripted IMAP server: the client under test talks to a real socket,
 // the server answers LOGIN/SELECT/FETCH/LOGOUT from fixed synthetic data.
-async function withImapServer(fetchResponse: readonly string[], run: (port: number, commands: string[]) => Promise<void>): Promise<void> {
+async function withImapServer(fetchResponse: readonly string[], run: (port: number, commands: string[]) => Promise<void>, searchResponse: readonly string[] = ['* SEARCH']): Promise<void> {
   const commands: string[] = [];
   const server = createServer((socket) => {
     socket.write('* OK ready\r\n');
@@ -28,6 +28,7 @@ async function withImapServer(fetchResponse: readonly string[], run: (port: numb
         if (verb === 'LOGIN') socket.write(`${tag} OK logged in\r\n`);
         else if (verb === 'SELECT') socket.write(`* 2 EXISTS\r\n* OK [UIDNEXT 9] next\r\n${tag} OK selected\r\n`);
         else if (verb === 'FETCH') socket.write(`${fetchResponse.join('\r\n')}\r\n${tag} OK done\r\n`);
+        else if (verb === 'SEARCH') socket.write(`${searchResponse.join('\r\n')}\r\n${tag} OK done\r\n`);
         else if (verb === 'LOGOUT') { socket.write(`* BYE\r\n${tag} OK bye\r\n`); socket.end(); }
       }
     });
@@ -77,6 +78,39 @@ test('fetchSummaries rejects an invalid range and surfaces a rejected FETCH', as
     await client.connect();
     await assert.rejects(() => client.fetchSummaries(0, 5), { code: 'INVALID_INPUT' });
     await assert.rejects(() => client.fetchSummaries(5, 1), { code: 'INVALID_INPUT' });
+    client.close();
+  });
+});
+
+test('searchSummaries searches the text, then fetches only the newest matches', async () => {
+  await withImapServer([
+    '* 2 FETCH (UID 8 FLAGS () INTERNALDATE "02-Sep-2026 11:00:00 +0000" ENVELOPE (NIL "Invoice" ((NIL NIL "dave" "acme.example")) NIL NIL NIL NIL NIL NIL))',
+  ], async (port, commands) => {
+    const client = createImapClient({ host: '127.0.0.1', port, tls: false });
+    await client.connect();
+    await client.login('alice@acme.example', 'synthetic-password');
+    await client.select('INBOX');
+    const summaries = await client.searchSummaries('in"voice', 1);
+    await client.logout();
+
+    assert.ok(commands.some((line) => line.endsWith('SEARCH CHARSET UTF-8 TEXT "in\\"voice"')));
+    // Matches 1, 2 and 7 are found; only the newest one (limit 1) is fetched.
+    assert.ok(commands.some((line) => /FETCH 7 \(UID FLAGS INTERNALDATE ENVELOPE\)$/u.test(line)));
+    assert.deepEqual(summaries.map((summary) => summary.subject), ['Invoice']);
+  }, ['* SEARCH 1 2 7']);
+});
+
+test('searchSummaries returns an empty list without a FETCH when nothing matches, and rejects unsafe input', async () => {
+  await withImapServer([], async (port, commands) => {
+    const client = createImapClient({ host: '127.0.0.1', port, tls: false });
+    await client.connect();
+    await client.login('alice@acme.example', 'synthetic-password');
+    await client.select('INBOX');
+    assert.deepEqual(await client.searchSummaries('nothing', 10), []);
+    assert.equal(commands.some((line) => /\sFETCH\s/u.test(line)), false);
+    await assert.rejects(() => client.searchSummaries('a\r\nb', 10), { code: 'INVALID_INPUT' });
+    await assert.rejects(() => client.searchSummaries('', 10), { code: 'INVALID_INPUT' });
+    await assert.rejects(() => client.searchSummaries('text', 0), { code: 'INVALID_INPUT' });
     client.close();
   });
 });

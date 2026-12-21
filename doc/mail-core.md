@@ -417,11 +417,12 @@ Postfix interoperability.
 
 ## Web message routes
 
-The web UI reaches the mailbox through three authenticated routes in
+The web UI reaches the mailbox through four authenticated routes in
 `src/runtime/server.ts` (backend calls in `src/runtime/mail-routes.ts`):
 
 | Route | Backend | Notes |
 |---|---|---|
+| `GET /api/mail/messages?folder=<key>&q=<text>` | IMAP `SELECT`, then `FETCH` or `SEARCH CHARSET UTF-8 TEXT` | `folder` is `inbox` (default), `sent`, `drafts`, `trash` or `archive`; any other value is `400 INVALID_FOLDER`. `q` is optional, at most 200 characters, no control characters (`400 INVALID_QUERY`). If the server answers `SELECT` with `NO [NONEXISTENT]`, the folder is not created yet and the route returns an empty list. Any other `SELECT` failure is `503`. The newest 50 messages or matches are returned. A backend error is `503`. |
 | `GET /api/mail/messages/:id` | IMAP `UID FETCH ... BODY.PEEK[]` | Does not set `\Seen`. At most 1 MiB is read; `truncated` is set if the message is longer. |
 | `POST /api/mail/messages/:id/archive` | IMAP `UID MOVE` to `Archive` | The folder is created if missing. |
 | `POST /api/mail/send` | SMTP submission with STARTTLS and AUTH | Plain-text body only. No attachments yet (`ATTACHMENTS_NOT_SUPPORTED`). |

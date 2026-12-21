@@ -7,7 +7,8 @@
 // resource is derived only from the authenticated session's tenant/user scope:
 // mail is read over IMAP with the session's own mailbox login, CalDAV/CardDAV
 // objects come from the tenant-scoped PostgreSQL stores, discovery from the
-// tenant-bound contract. Nothing here catches a backend failure — a missing or
+// tenant-bound contract. Nothing here catches a backend failure (except a mail
+// folder that the server reports as NONEXISTENT, which is an empty folder) — a missing or
 // failing backend must reach `server.ts` as an error (503), never as an empty
 // list.
 
@@ -20,7 +21,8 @@ interface ApiScope { tenantId: string; userId: string; role: string }
 interface ApiContext {
   readonly domain: string | undefined;
   readonly mailCredentials: { readonly mailAddress: string; readonly password: string } | null;
-  readonly mailQuery?: { readonly folder: string; readonly search: string };
+  /** Validated query of a mail list request: a folder key (`starred` or one from `FOLDER_MAILBOXES`) and an optional search text. */
+  readonly mailQuery?: { readonly folder: string; readonly search: string | null };
   readonly discoveryService?: 'caldav' | 'carddav';
 }
 type ApiResource = (scope: ApiScope, context: ApiContext) => Promise<Record<string, unknown>>;
@@ -43,6 +45,7 @@ export interface ProductionApiResourceOptions {
 }
 
 const DEFAULT_MAIL_PAGE_SIZE = 50;
+const DEFAULT_MAIL_FOLDER = 'inbox';
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -81,12 +84,14 @@ export function createProductionApiResources({
 
   const resources: ProductionApiResources = {
     async mail(_scope, context) {
-      const folderKey = context.mailQuery?.folder ?? 'inbox';
-      const search = (context.mailQuery?.search ?? '').toLowerCase();
-      // `starred` is the INBOX filtered by the \Flagged flag; search matches the newest page only.
-      const mailbox = FOLDER_MAILBOXES[folderKey === 'starred' ? 'inbox' : folderKey];
-      if (mailbox === undefined) throw resourceError('unknown mail folder', 'MAIL_FOLDER_UNKNOWN');
-      const idPrefix = folderKey === 'inbox' || folderKey === 'starred' ? '' : `${folderKey}:`;
+      const folder = context.mailQuery?.folder ?? DEFAULT_MAIL_FOLDER;
+      const search = context.mailQuery?.search ?? null;
+      // `starred` is the INBOX filtered by the \Flagged flag, not a separate mailbox.
+      const starred = folder === 'starred';
+      const mailboxKey = starred ? DEFAULT_MAIL_FOLDER : folder;
+      const mailbox = Object.hasOwn(FOLDER_MAILBOXES, mailboxKey) ? FOLDER_MAILBOXES[mailboxKey] : undefined;
+      if (mailbox === undefined) throw resourceError('mail folder is not supported', 'MAIL_FOLDER_UNSUPPORTED');
+      const idPrefix = mailboxKey === DEFAULT_MAIL_FOLDER ? '' : `${mailboxKey}:`;
       if (createImapClient === undefined) throw resourceError('mail backend is not configured', 'MAIL_BACKEND_UNAVAILABLE');
       const credentials = context.mailCredentials;
       if (credentials === null) throw resourceError('session has no mailbox credentials', 'MAIL_CREDENTIALS_UNAVAILABLE');
@@ -101,21 +106,36 @@ export function createProductionApiResources({
         await client.connect();
         connected = true;
         await client.login(credentials.mailAddress, credentials.password);
-        const status = await client.select(mailbox);
-        const summaries: readonly ImapMessageSummary[] = status.exists === 0
-          ? []
-          : await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
-        const selected = summaries.filter((summary) => {
-          if (folderKey === 'starred' && !summary.flags.some((flag) => flag.toLowerCase() === '\\flagged')) return false;
-          return search === '' || [summary.subject, summary.from, summary.to].some((field) => (field ?? '').toLowerCase().includes(search));
-        });
+        let status: { readonly exists: number };
+        try {
+          status = await client.select(mailbox);
+        } catch (error) {
+          // Only an explicit NONEXISTENT answer means the folder is not created yet (for example Sent before the first send).
+          // Every other SELECT failure is a backend error and must reach server.ts as a 503.
+          if (
+            mailbox !== 'INBOX' && error !== null && typeof error === 'object'
+            && 'code' in error && error.code === 'COMMAND_REJECTED'
+            && 'responseCode' in error && error.responseCode === 'NONEXISTENT'
+          ) {
+            return { folder, total: 0, search, messages: [] };
+          }
+          throw error;
+        }
+        let found: readonly ImapMessageSummary[];
+        if (status.exists === 0) found = [];
+        else if (search !== null) found = await client.searchSummaries(search, mailPageSize);
+        else found = await client.fetchSummaries(Math.max(1, status.exists - mailPageSize + 1), status.exists);
+        const summaries = starred
+          ? found.filter((summary) => summary.flags.some((flag) => flag.toLowerCase() === '\\flagged'))
+          : found;
         return {
-          folder: mailbox,
+          folder,
           total: status.exists,
-          messages: selected.map((summary) => ({
+          search,
+          messages: summaries.map((summary) => ({
             id: `${idPrefix}${summary.uid}`,
             uid: summary.uid,
-            folder: mailbox,
+            folder,
             from: summary.from,
             to: summary.to,
             subject: summary.subject,
