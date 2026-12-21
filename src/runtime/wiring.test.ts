@@ -503,7 +503,10 @@ test('browser requests for the inbox, folders, search, calendar, contacts and di
     const api = browserApi(app, config, runtime, await login(runtime, 'alice@acme.example'));
     const subjects = (payload: Record<string, unknown>) => jsonArray(payload.messages).map((message) => jsonObject(message).subject);
 
-    // The browser lists a folder with `/mail/folders/<folder>` and searches with `/mail/search?q=`.
+    // The browser lists a folder and searches with `/mail/messages?folder=<folder>&q=<text>`.
+    // The server also keeps the older `/mail/folders/<folder>` and `/mail/search?q=` routes.
+    assert.deepEqual(subjects(await api.request('/mail/messages?folder=inbox')), ['alice newest', 'alice-secret-subject']);
+    assert.deepEqual(subjects(await api.request('/mail/messages?folder=sent&q=invoice')), ['alice sent invoice']);
     assert.deepEqual(subjects(await api.request('/mail/folders/inbox')), ['alice newest', 'alice-secret-subject']);
     assert.deepEqual(subjects(await api.request('/mail/folders/sent')), ['alice sent invoice', 'alice sent report']);
     assert.ok(FakeImapClient.selected.includes('Sent'));
