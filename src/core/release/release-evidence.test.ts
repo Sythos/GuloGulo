@@ -33,7 +33,7 @@ function validEvidence(overrides: { section30?: Record<string, string> } = {}) {
   return {
     evidenceVersion: '1.0',
     product: 'Gulo Gulo',
-    version: '0.1.9',
+    version: '0.1.10',
     commitSha: COMMIT,
     generatedAt: '2026-08-23T00:00:00Z',
     releaseDecision: 'conditional',
